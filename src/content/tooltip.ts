@@ -125,6 +125,8 @@ export interface TooltipHoverIntent {
 export interface TooltipContent {
   /** 唯一的内容通道：一律 textContent 写入，引擎返回什么都只是文字。 */
   text: string;
+  /** 译文下方的轻量提示（例如流式输出半途中断时的错误原因）；同样一律 textContent 写入。 */
+  notice?: string;
   /** 视觉状态；省略即普通译文。 */
   state?: TooltipState;
   buttons?: TooltipButton[];
@@ -307,6 +309,16 @@ const TOOLTIP_CSS = `
   }
 
   /* 翻译中：降饱和的次级色 + 轻微脉冲（这一屏只有一行字，呼吸比转圈合适）。 */
+  .jy-bubble[data-streaming] .jy-text::after {
+    content: '';
+    display: inline-block;
+    width: 2px;
+    height: 1em;
+    margin-left: 3px;
+    background: currentColor;
+    vertical-align: text-bottom;
+  }
+  .jy-bubble[data-state="pending"][data-streaming] .jy-text { color: var(--jy-text); animation: none; }
   .jy-bubble[data-state="pending"] .jy-text {
     color: var(--jy-text-2);
     animation: jy-pulse 1.4s ease-in-out infinite;
@@ -315,6 +327,22 @@ const TOOLTIP_CSS = `
   /* 失败：深底上提亮过的红，是**文字**不是按钮（失败态没有可复制的东西）。 */
   .jy-bubble[data-state="error"] .jy-text {
     color: var(--jy-danger);
+  }
+
+  /* 流式已有部分译文后再中断：保留主文字可读颜色，把轻量错误提示放到下方 .jy-notice。 */
+  .jy-bubble[data-state="error"][data-has-notice] .jy-text {
+    color: var(--jy-text);
+  }
+
+  .jy-notice {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--jy-border);
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--jy-danger);
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
   }
 
   @keyframes jy-pulse {
@@ -416,6 +444,8 @@ interface BubbleParts {
   bubble: HTMLElement;
   /** 承载译文的节点，同时是 role=status 的常驻活区。 */
   text: HTMLElement;
+  /** 译文下方的轻量错误提示；无提示时不在树里。 */
+  notice: HTMLElement;
   /** 按钮行的容器；没有按钮时不在树里。 */
   actions: HTMLElement;
 }
@@ -439,6 +469,72 @@ let buttonHandlers = new WeakMap<HTMLButtonElement, (button: HTMLButtonElement) 
  */
 let hoverIntent: TooltipHoverIntent | null = null;
 let intentTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * 浮层的**唯一所有者**。悬停与划词（含待触发的小气泡 chip）都通过 {@link createTooltipOwner}
+ * 使用同一个浮层：任何一方 show 都会同步释放上一任所有者（触发它的 onRelease，用于立刻 abort
+ * 在飞请求），关闭（hideTooltip）同理。直接调用 showTooltip 也视为一个新所有者。
+ */
+interface ActiveOwner {
+  token: symbol;
+  onRelease?: () => void;
+}
+let activeOwner: ActiveOwner | null = null;
+/** 当前这一屏是否已由 append 开启流式写入（第一段增量替换占位文案，之后只追加）。 */
+let streamOpen = false;
+/** 浮层显示/关闭的生命周期订阅：悬停用它在别人抢走浮层时立刻作废未到点的延时。 */
+const lifecycleListeners = new Set<() => void>();
+
+function notifyTooltipLifecycle(): void {
+  for (const listener of Array.from(lifecycleListeners)) {
+    try {
+      listener();
+    } catch {
+      // 一个订阅者失败不该拖垮整次渲染。
+    }
+  }
+}
+
+/** 订阅浮层每次显示/关闭；返回取消订阅函数。 */
+export function subscribeTooltipLifecycle(listener: () => void): () => void {
+  lifecycleListeners.add(listener);
+  return () => {
+    lifecycleListeners.delete(listener);
+  };
+}
+
+function releaseActiveOwner(): void {
+  const owner = activeOwner;
+  if (owner === null) return;
+  activeOwner = null;
+  streamOpen = false;
+  owner.onRelease?.();
+}
+
+/** 纯文本安全追加：只走 Text 节点，绝不把字符串当 HTML 解析。 */
+function appendTextNode(container: HTMLElement, text: string): void {
+  if (text === '') return;
+  const last = container.lastChild;
+  if (last !== null && last.nodeType === Node.TEXT_NODE) {
+    (last as Text).appendData(text);
+    return;
+  }
+  container.append(document.createTextNode(text));
+}
+
+/**
+ * 增量写入文本：新文本只是当前文本的延长时只追加后缀（游标 = 已显示文本的长度），
+ * 不重建已有节点、不制造多余活区变化；不匹配时才整体替换。
+ */
+function writeBubbleText(container: HTMLElement, next: string): void {
+  const current = container.textContent ?? '';
+  if (current === next) return;
+  if (current !== '' && next.startsWith(current)) {
+    appendTextNode(container, next.slice(current.length));
+    return;
+  }
+  container.textContent = next;
+}
 
 function clearIntentTimer(): void {
   if (intentTimer === null) return;
@@ -541,6 +637,58 @@ export function layoutTooltip(
   return { left: position.left, top: position.top, placement, caretX };
 }
 
+/** 浮层所有者租约：悬停与划词共用的唯一入口，替换/关闭时同步释放上一任。 */
+export interface TooltipOwner {
+  /** 显示内容并取得所有权（不同所有者会同步释放上一任）。 */
+  show(rect: TooltipRect, content: TooltipContent): void;
+  /** 仅在仍持有所有权时更新内容；失去所有权后是空操作并返回 false。 */
+  update(rect: TooltipRect, content: TooltipContent): boolean;
+  /** 仅在仍持有所有权且处于 pending 时安全追加一段增量文本。 */
+  append(delta: string): boolean;
+  /** 仅在仍持有所有权时关闭浮层。 */
+  hide(): void;
+  /** 当前是否仍持有可见浮层。 */
+  isActive(): boolean;
+}
+
+export function createTooltipOwner(onRelease?: () => void): TooltipOwner {
+  const token = Symbol('jy-tooltip-owner');
+  const isActive = (): boolean => host !== null && activeOwner?.token === token;
+  return {
+    show(rect, content) {
+      if (activeOwner?.token !== token) {
+        releaseActiveOwner();
+        activeOwner = { token, onRelease };
+      }
+      showTooltipInternal(rect, content);
+    },
+    update(rect, content) {
+      if (!isActive()) return false;
+      showTooltipInternal(rect, content);
+      return true;
+    },
+    append(delta) {
+      const parts = skeleton;
+      if (!isActive() || delta === '' || parts === null) return false;
+      // 只有 pending 这一屏才接受增量；完成/失败之后的迟到增量一律忽略。
+      if (parts.bubble.getAttribute('data-state') !== 'pending') return false;
+      if (!streamOpen) {
+        // 第一段增量替换掉占位文案（「翻译中…」），之后只往后追加。
+        parts.text.textContent = '';
+        parts.bubble.setAttribute('data-streaming', '');
+        streamOpen = true;
+      }
+      appendTextNode(parts.text, delta);
+      return true;
+    },
+    hide() {
+      if (!isActive()) return;
+      hideTooltip();
+    },
+    isActive,
+  };
+}
+
 function viewportSize(): TooltipViewport {
   return { width: window.innerWidth, height: window.innerHeight };
 }
@@ -594,13 +742,18 @@ function createBubbleSkeleton(): BubbleParts {
   text.setAttribute('aria-atomic', 'true');
   bubble.append(text);
 
+  // 译文下方的轻量提示（流式部分输出后中断时挂上，其余状态摘掉）。
+  const notice = document.createElement('div');
+  notice.className = 'jy-notice';
+  notice.setAttribute('role', 'alert');
+
   // 按钮行按需挂/摘（空行会白留 .jy-actions 的 10px 上边距）；按钮不在活区里，
   // 重建它不会打断播报——活区只有 .jy-text 一个。
   const actions = document.createElement('div');
   actions.className = 'jy-actions';
 
   layer.append(bubble);
-  return { layer, bubble, text, actions };
+  return { layer, bubble, text, notice, actions };
 }
 
 /** 把内容写进骨架：只改属性与文字，**绝不换节点**（换节点＝活区收不到变化）。 */
@@ -609,7 +762,21 @@ function renderBubble(parts: BubbleParts, content: TooltipContent): void {
   parts.bubble.setAttribute('data-variant', content.variant ?? 'bubble');
   // 只在文字真的变了时才写：同一段反复进入（缓存命中）拿到的是同一份译文，
   // 再写一遍等于又制造一次活区变化，读屏会重复念同一句话。
-  if (parts.text.textContent !== content.text) parts.text.textContent = content.text;
+  writeBubbleText(parts.text, content.text);
+
+  const notice = content.notice ?? '';
+  if (notice !== '') {
+    parts.bubble.setAttribute('data-has-notice', '');
+    if (parts.notice.textContent !== notice) parts.notice.textContent = notice;
+    if (parts.notice.parentNode === null) {
+      if (parts.actions.parentNode === parts.bubble) parts.bubble.insertBefore(parts.notice, parts.actions);
+      else parts.bubble.append(parts.notice);
+    }
+  } else {
+    parts.bubble.removeAttribute('data-has-notice');
+    parts.notice.textContent = '';
+    parts.notice.remove();
+  }
 
   parts.actions.replaceChildren();
   const buttons = content.buttons ?? [];
@@ -723,13 +890,22 @@ function detachListeners(): void {
  * hide() 时全部摘掉。`content.hoverIntent` 每一屏重新起算（见 {@link armHoverIntent}）。
  */
 export function showTooltip(rect: TooltipRect, content: TooltipContent): void {
+  // 直接 show 视为新的匿名所有者：上一任所有者（含在飞请求）立刻被释放。
+  releaseActiveOwner();
+  showTooltipInternal(rect, content);
+}
+
+function showTooltipInternal(rect: TooltipRect, content: TooltipContent): void {
   const { node, style, parts } = ensureHost();
+  // 每一屏都从整段文本开始；流式追加由 owner.append 重新开启。
+  streamOpen = false;
   // 顺序有意如此：**先**把骨架（含 role=status 的活区）挂进文档，**再**写内容。
   // 读屏播报的是"已存在区域内部的变化"；反过来（先写内容、再连节点一起插入）那句文字
   // 是随区域一起出现的，不会被念。
   if (parts.layer.parentNode !== node.shadowRoot) node.shadowRoot?.replaceChildren(style, parts.layer);
   // 首次显示、以及被外部（测试清理、扩展热更）摘掉后再显示：一律确保它真的在树上。
   if (!node.isConnected) document.documentElement.append(node);
+  parts.bubble.removeAttribute('data-streaming');
   renderBubble(parts, content);
   armHoverIntent(content.hoverIntent);
 
@@ -741,6 +917,7 @@ export function showTooltip(rect: TooltipRect, content: TooltipContent): void {
   parts.bubble.setAttribute('data-placement', layout.placement);
   if (layout.caretX !== null) parts.layer.style.setProperty('--jy-caret-x', `${layout.caretX}px`);
 
+  notifyTooltipLifecycle();
   if (listeners !== null) return;
   const onPointerdown = (event: PointerEvent): void => {
     // 气泡内部（含 Shadow DOM 里的按钮）的按下不算"点外部"；composedPath 穿透 shadow 边界。
@@ -764,6 +941,9 @@ export function hideTooltip(): void {
   detachListeners();
   // 未到点的悬停意图必须在这里一起作废：气泡都没了还留着计时器，到点就是一次没人要的请求。
   armHoverIntent(undefined);
+  releaseActiveOwner();
+  streamOpen = false;
+  notifyTooltipLifecycle();
   if (host === null) return;
   host.remove();
   host = null;

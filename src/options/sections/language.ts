@@ -12,6 +12,31 @@ const sourceLangSelect = document.getElementById('source-lang') as HTMLSelectEle
 const displayModeSelect = document.getElementById('display-mode') as HTMLSelectElement;
 const status = document.getElementById('language-status') as HTMLElement;
 
+// 本地例句，不依赖引擎或用户页面内容。
+const samples: Record<string, string> = {
+  'zh-Hans': '越过群山，世界就在眼前。',
+  'zh-Hant': '越過群山，世界就在眼前。',
+  en: 'Beyond the mountains, the world awaits.',
+  ja: '山を越えれば、世界が待っている。',
+  ko: '산 너머에 세상이 기다리고 있어요.',
+  fr: 'Au-delà des montagnes, le monde vous attend.',
+  de: 'Hinter den Bergen wartet die Welt.',
+  es: 'Más allá de las montañas, el mundo te espera.',
+  ru: 'За горами вас ждёт целый мир.',
+};
+
+function renderPreview(): void {
+  const source = document.getElementById('sample-source')!;
+  const target = document.getElementById('sample-target')!;
+  const from = sourceLangSelect.value;
+  const to = targetLangSelect.value;
+  source.lang = from === 'auto' ? (to === 'en' ? 'zh-Hans' : 'en') : from;
+  target.lang = to;
+  source.hidden = displayModeSelect.value !== 'bilingual';
+  source.textContent = samples[source.lang] ?? '';
+  target.textContent = samples[to] ?? '';
+}
+
 type FieldName = 'targetLang' | 'sourceLang' | 'displayMode';
 
 /** 显式逐个构造增量：`{ [field]: value }` 这种计算属性在 TS 里会被放宽成 `{[x: string]: string}`。 */
@@ -23,6 +48,7 @@ function patchFor(field: FieldName, value: string): Partial<Settings> {
 
 function bindSelect(ctx: SectionContext, select: HTMLSelectElement, field: FieldName, label: string): void {
   select.addEventListener('change', () => {
+    renderPreview();
     void (async () => {
       const ok = await ctx.save(status, `保存${label}失败`, patchFor(field, select.value));
       if (ok) return;
@@ -30,6 +56,7 @@ function bindSelect(ctx: SectionContext, select: HTMLSelectElement, field: Field
       // 留在用户刚选的值上等于界面撒谎。
       const current = ctx.settings();
       if (current !== null) select.value = current[field];
+      renderPreview();
     })();
   });
 }
@@ -60,5 +87,6 @@ export const languageSection: Section = {
       current.sourceLang,
     );
     fillSelect(displayModeSelect, DISPLAY_MODES, current.displayMode);
+    renderPreview();
   },
 };

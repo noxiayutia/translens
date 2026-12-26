@@ -1,17 +1,19 @@
 // src/shared/host-permission.ts
 
 /**
- * 可选宿主权限（`optional_host_permissions`）的查询与申请。
+ * 宿主权限的查询与申请（`permissions.contains` / `permissions.request`）。
  *
- * manifest 里声明了 `http://*` 与 `https://*` 两个宿主模式（各自覆盖该协议下的全部站点），
- * 但**声明不等于已授权**：Chrome 要求可选权限必须在**用户手势**里用 `permissions.request()`
- * 申请，只声明不申请等于永远没授权，发往用户自己端点的 `fetch` 会被浏览器拦下——
- * 而拦下来只是一个失败的 fetch，错误会伪装成 `NETWORK`（断网），用户完全不知道该去哪儿授权。
+ * **今天的来源不是可选权限**：`optional_host_permissions` 已在 D2=(b) 整条删除，
+ * `http://*` / `https://*` 这两个范围由静态 `content_scripts.matches` 提供——实测
+ * `permissions.getAll().origins` 与 `contains()` 都按它作答（读数见
+ * `docs/compliance/permission-snapshot.md` 的 ⑥）。于是今天：
  *
- * 所以这里是两个调用方共用的唯一入口：
- * - **设置页**在「保存」按钮的用户手势里申请（{@link requestHostPermission}）；
- * - **引擎**在发请求前查询（{@link hasHostPermission}），没授权就抛一句能指路的错误，
- *   而不是让浏览器的拦截伪装成网络故障。
+ * - {@link hasHostPermission} 恒为 `true`；
+ * - {@link requestHostPermission} **走不到**（设置页只在 `contains()` 为假时才申请），
+ *   真走到也不会弹框——那个范围已经授过了。
+ *
+ * 两个调用方共用这一个入口：**设置页**在保存的用户手势里申请（今天走不到，见上），
+ * **引擎**在发请求前查询（今天恒放行，留着是为了收窄注入时不用改适配器）。
  *
  * 对扩展 API 的访问一律先看 `typeof chrome`：`src/engines` 必须能在**纯 Node** 里被直接
  * import 并单测（见 `tests/core/layering.test.ts` 的分层守卫），拿不到权限 API 时

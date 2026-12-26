@@ -1,4 +1,16 @@
 import { containsKana, isStructureToken, isTranslatableText, normalizeText, shouldSkip } from '../core/lang';
+import {
+  MAX_TOKENS_PER_SEGMENT,
+  MAX_TOKEN_TEXT,
+  PLACEHOLDER_RE,
+  extractToken,
+  linkBoundary,
+  isTokenElement,
+  tokenPlaceholder,
+  type InlineToken,
+} from './inline-token';
+import { snapshotLink } from './inline-link';
+import { isBlockMathElement, isInlineMathElement, isMathElement, locateMathElement } from './math';
 
 /** 译文宿主的落点。整元素段落交给渲染器按布局规则决定；松散文本段落必须显式给出位置。 */
 export type SegmentAnchor =
@@ -27,6 +39,16 @@ export interface ExtractedSegment {
    * 这一项只是为了不动对外接口而保留声明（`resolveInsertion` 仍认识它）。
    */
   prepend?: boolean;
+  /**
+   * 本段里的行内 token（句子里的 `<code>` / `<kbd>` / `<samp>`，见 `content/inline-token.ts`）。
+   * 段文本里对应位置是占位符 `{{n}}`；渲染端按它把占位符还原成带样式的节点。
+   *
+   * **没有这一项 = 本段没有 token**：整块代码、预算超限、开关关闭三种情况都会落到这里，
+   * 于是"要不要走还原路径"在渲染端只有一个判据，不需要第二份开关。
+   */
+  tokens?: InlineToken[];
+  /** 关闭占位符时无法定位译文链接，保留可点击原文。 */
+  keepOriginalLinks?: boolean;
 }
 
 export interface ExtractorOptions {
@@ -51,6 +73,39 @@ export interface ExtractorOptions {
    */
   pageHasKana?: boolean;
   shouldSkipText?: (text: string) => boolean;
+  /**
+   * 行内 token 开关（T1 的降级开关 `inlineTokenEnabled`）。
+   *
+   * **省略 / true = 分词**，false = 逐字回到本参数出现之前的行为（行内 `<code>` 整块跳过，
+   * 段文本里没有占位符，段落对象上也没有 `tokens`）。默认值取 true：这是修缺陷，
+   * 不是加功能——开关是给"万一真实模型照抄不住占位符"留的退路。
+   *
+   * 为什么不做成"传了就分词"的另一个参数名：开关只有一处语义，读它的人要能一眼看出
+   * 关掉之后会回到哪种行为（T1 验收 9 的 parity 就钉在这句话上）。
+   */
+  inlineTokenEnabled?: boolean;
+  /**
+   * 采集根（T4 的「仅正文」）：**只换根，不改任何判据**。
+   *
+   * 传 `document.body` 时扫 body 的孩子；传正文容器时扫那个容器的孩子——隐藏判定、
+   * 噪声闸、假名判定、token 分词、`data-jy-*` 副作用逐字相同，唯一变量是"从哪儿开始"。
+   * 这也是验收 8 要的形态：同一个页面全量与缩窄 root 的输出必须逐条相同或为子集。
+   *
+   * 三条边界：
+   * 1. `scope` **不在 `root` 里**（调用方拿着过期的节点、或传错了根）⇒ 退回 `root`；
+   * 2. `scope` 已脱离文档 ⇒ 退回 `root`（否则会在一个不在树上的子树里建出无法挂载的段落）；
+   * 3. `scope` 是**叶子元素**（没有元素孩子）⇒ 采到 0 段。这是"扫 root 的孩子"这个语义的
+   *    直接结果，不是缺陷——调用方要"连元素自身一起采"时用 {@link collectSegmentsWithin}。
+   */
+  scope?: Element;
+  /**
+   * 整页模式跳过页面框架（导航 / 页脚 / 侧边栏 / 顶层横幅）：`true` 时 `visitBlock` /
+   * `visitContent` / `isSkippable` 遇到 {@link isPageChromeElement} 整棵子树直接跳过、不下钻。
+   *
+   * **缺省按 `false` 处理**（`options.skipPageChrome === true`）：直接调 `collectSegments`
+   * 的旧单测与 v0.1.0 金标准基线因此完全不受影响；真实整页链路由设置里的默认值 `true` 驱动。
+   */
+  skipPageChrome?: boolean;
 }
 
 /**
@@ -108,6 +163,43 @@ const SKIP_TAGS = new Set([
  */
 export function hasSkipTag(element: Element): boolean {
   return SKIP_TAGS.has(element.tagName) || SKIP_TAGS.has(element.tagName.toUpperCase());
+}
+
+/** 页面框架噪音标签：整棵子树都不是正文。 */
+const PAGE_CHROME_TAGS = new Set(['NAV', 'FOOTER', 'ASIDE']);
+
+/** 页面框架噪音 ARIA role。 */
+const PAGE_CHROME_ROLES = new Set(['navigation', 'contentinfo', 'complementary', 'banner']);
+
+/**
+ * 页面框架噪音的**唯一判据**（整页模式 `skipPageChrome` 与诊断模式共用）。
+ *
+ * - `nav` / `footer` / `aside` 与 role 为导航 / 页脚 / 侧边栏 / 横幅的元素一律算；
+ * - `<header>` 有防误杀保护：显式 `role="banner"` 算页面横幅（即使套在 `body > div > header`
+ *   这种 GitHub 顶栏结构里）；未显式标 banner 时，`<article>` / `<main>` / `[role="main"]`
+ *   内部的 `<header>` 是正文标题区，绝不跳过——只有 `body > header` 顶层横幅才跳过。
+ */
+export function isPageChromeElement(element: Element): boolean {
+  const tag = element.tagName.toUpperCase();
+  if (PAGE_CHROME_TAGS.has(tag)) return true;
+  const role = (element.getAttribute('role') ?? '').trim().toLowerCase();
+  if (PAGE_CHROME_ROLES.has(role)) return true;
+  if (tag === 'HEADER') {
+    if (element.closest('article, main, [role="main"]') !== null) return false;
+    return element.parentElement?.tagName.toUpperCase() === 'BODY';
+  }
+  return false;
+}
+
+/**
+ * 从给定元素沿祖先链向上找最近的页面框架噪音容器（含自身）。
+ * 诊断模式据此报告「自身 / 祖先 <element>」。
+ */
+export function locatePageChrome(element: Element): Element | undefined {
+  for (let node: Element | null = element; node !== null; node = node.parentElement) {
+    if (isPageChromeElement(node)) return node;
+  }
+  return undefined;
 }
 
 const BLOCK_DISPLAYS = new Set([
@@ -169,7 +261,14 @@ export function createStyleLookup(): StyleLookup {
     if (cached !== undefined) return cached;
     // 不用宿主全局：元素属于哪个文档就问哪个文档的视图，同源 iframe 里也拿得到它自己的样式。
     const view = element.ownerDocument?.defaultView;
-    const style = view?.getComputedStyle(element);
+    // 计算样式是"尽力而为"的读数：个别引擎（jsdom 对 MathML 元素）会在 getComputedStyle
+    // 里抛错，不能因为一个公式节点把整页采集打断——取不到就按未知/空 display 处理。
+    let style: CSSStyleDeclaration | undefined;
+    try {
+      style = view?.getComputedStyle(element);
+    } catch {
+      style = undefined;
+    }
     const entry: ElementStyle = {
       display: style?.display ?? '',
       visibility: style?.visibility ?? '',
@@ -250,7 +349,14 @@ function isZeroAreaBox(element: Element): boolean {
  * 免得「这里跳过、那里不跳过」两处规则漂移。
  */
 function isSkippedForText(element: Element): boolean {
-  return hasSkipTag(element) || isEditable(element) || element.closest('[data-jy-root]') !== null;
+  return (
+    hasSkipTag(element) ||
+    isEditable(element) ||
+    element.closest('[data-jy-root]') !== null ||
+    // 数学公式一律不当纯文本读（含块级与行内）：行内公式由 `inlineText` / `visitContent`
+    // 在 tokenize 打开时走占位符；块级公式由上游跳过整棵子树。
+    isMathElement(element)
+  );
 }
 
 /**
@@ -308,6 +414,13 @@ export function findLeafTextAncestor(element: Element | null): HTMLElement | nul
   for (let node: Element | null = element; node !== null; node = node.parentElement) {
     // 1. 命中即停：这些区域不是"还没找到段落"，是"这里永远不翻译"。
     if (node.closest('[data-jy-root]') !== null) return null;
+    // 数学公式：块级公式（含其内部任意后代）不触发悬停翻译；行内公式本身不是段落，
+    // 跳过整个公式子树继续向上找包含它的段落块。
+    const mathAncestor = locateMathElement(node);
+    if (mathAncestor !== undefined) {
+      if (isBlockMathElement(mathAncestor, styleOf)) return null;
+      continue;
+    }
     if (hasSkipTag(node) || isEditable(node)) return null;
     // 隐藏元素本身没有可悬停的字面（display:none 不产生盒），但它的可见祖先照常是段落，
     // 所以不返回、继续向上。（aria-hidden 的可见节点走到下面的正常判定。）
@@ -412,7 +525,14 @@ const CJK_CHAR = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\u
  * 会把 `5 $` / `50 %` / `a + b` / `Well ...` / `plan — announced` 里的空格一起删掉，
  * 抽出来的文本就不再是页面上写的文本，送翻译、算缓存 key、以后术语表匹配全都跟着偏。
  */
-function needsSeparator(previous: string, next: string): boolean {
+function needsSeparator(previous: string, next: string, tokens?: InlineToken[]): boolean {
+  // 链接边界本身不可见，拼接相邻英文词时仍按标签内的首尾字符判断。
+  if (tokens?.length) {
+    const close = previous.endsWith('}}') && /\{\{(\d+)\}\}$/.exec(previous);
+    const open = next.startsWith('{{') && /^\{\{(\d+)\}\}/.exec(next);
+    if (close && tokens[Number(close[1]) - 1]?.tag === '/A') previous = previous.slice(0, -close[0].length);
+    if (open && tokens[Number(open[1]) - 1]?.tag === 'A') next = next.slice(open[0].length);
+  }
   if (previous.length === 0 || next.length === 0) return false;
   const last = previous[previous.length - 1];
   const first = next[0];
@@ -441,26 +561,71 @@ function collapseSpaces(raw: string): string {
  * 隐藏元素、块级边界以及插件自己的宿主都是这样。渲染器的「仅译文」模式正是按这条判据
  * 决定哪些节点属于**这一段**（见 `content/renderer.ts` 的 `runNodes`）：多藏一个节点
  * 就可能把兄弟段落连它的译文一起藏掉，所以判据必须与采集端是同一份。
+ *
+ * **`tokens` 参数（T1）**：传了数组就开启"行内 token"——句子里的 `<code>` / `<kbd>` / `<samp>`
+ * 不再整块消失，而是在本段文本里留下占位符 `{{n}}`，token 本身登记进这个数组。
+ * **不传 = 本参数出现之前的行为逐字不变**（v0.1.0：整块跳过）。开关的语义就落在这一个
+ * 可空参数上：调用方要么给一个数组（分词），要么不给（不分词），没有第三态。
  */
-export function inlineText(element: Element, styleOf: StyleLookup): string {
+export function inlineText(
+  element: Element,
+  styleOf: StyleLookup,
+  tokens?: InlineToken[],
+  skipChrome = false,
+): string {
   let result = '';
+
+  // 顶层和嵌套的链接走同一条路径。图片或空锚点留在原位，不占译文位置。
+  const walkContents = (child: Element): void => {
+    const link = tokens && snapshotLink(child);
+    if (!link || !tokens) {
+      for (const node of Array.from(child.childNodes)) walk(node);
+      return;
+    }
+    const start = linkBoundary(tokens.length + 1, link);
+    tokens.push(start);
+    const before = result;
+    result = '';
+    for (const node of Array.from(child.childNodes)) walk(node);
+    if (!result.trim()) {
+      result = before;
+      tokens.pop();
+      return;
+    }
+    const end = linkBoundary(tokens.length + 1);
+    tokens.push(end);
+    const gap = needsSeparator(before, result, tokens) ? ' ' : '';
+    result = before + gap + tokenPlaceholder(start.index) + result + tokenPlaceholder(end.index);
+  };
 
   const walk = (node: Node): void => {
     if (node.nodeType === Node.TEXT_NODE) {
       const piece = collapseSpaces(node.nodeValue ?? '');
       if (piece === '') return;
-      if (needsSeparator(result, piece)) result += ' ';
+      if (needsSeparator(result, piece, tokens)) result += ' ';
       result += piece;
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const child = node as Element;
-    if (isSkippedForText(child) || isHidden(child, styleOf) || child.nodeName === 'BR') return;
+    if (skipChrome && isPageChromeElement(child)) return;
+    if (isSkippedForText(child) || isHidden(child, styleOf) || child.nodeName === 'BR') {
+      // 行内 token：句子里的那个词**要进段文本**，只是以占位符的形态进。
+      // 隐藏的、可编辑的、整块代码都不算（`isTokenElement` 那四道闸 + 上面这道隐藏闸）；
+      // 命中后**不再下钻**——token 内部不会再套一个 token。
+      if (tokens === undefined) return;
+      const token = extractToken(child, styleOf, tokens.length + 1);
+      if (token === null) return;
+      if (needsSeparator(result, tokenPlaceholder(token.index))) result += ' ';
+      result += tokenPlaceholder(token.index);
+      tokens.push(token);
+      return;
+    }
     if (isBlockBoundary(child, styleOf, 0)) return;
-    for (const grandChild of Array.from(child.childNodes)) walk(grandChild);
+    walkContents(child);
   };
 
-  for (const child of Array.from(element.childNodes)) walk(child);
+  walkContents(element);
   // 不 trim：首尾空白留给拼接处判断要不要补分隔符。
   return result;
 }
@@ -478,20 +643,45 @@ export function inlineText(element: Element, styleOf: StyleLookup): string {
  * 两处口径漂移。判"自己算不算文字节点"必须连自身的跳过/隐藏/块级判定一起做，
  * 这一份合成只留在这里一处，谁要用谁 import。
  */
-export function carriesVisibleText(node: Node, styleOf: StyleLookup): boolean {
+export function carriesVisibleText(node: Node, styleOf: StyleLookup, tokenize = false): boolean {
   if (node.nodeType === Node.TEXT_NODE) return (node.nodeValue ?? '').trim() !== '';
   if (node.nodeType !== Node.ELEMENT_NODE) return false;
   const element = node as Element;
   if (element.nodeName === 'BR') return false;
-  if (isSkippedForText(element) || isHidden(element, styleOf)) return false;
+  if (isHidden(element, styleOf)) return false;
+  /**
+   * 行内 token **必须判为承载文字**（T1）。
+   *
+   * 不判的后果就是本任务要修的缺陷本身：`hideOriginals()` 只搬"承载文字"的节点进隐藏
+   * 容器，而宿主紧跟第一个容器插入 ⇒ `<code>` 留在宿主**后面** ⇒ 页面上就是
+   * `[整句译文] → useEffect`（v0.1.0 的实测形态，见应用版 T1 的问题段）。
+   *
+   * `tokenize` 由调用方按"这一段有没有 tokens"给：开关关闭 / 整块代码时段落上没有
+   * `tokens`，判据就落回 v0.1.0（`<code>` 不承载文字、留在原位可见）。
+   */
+  if (tokenize && isTokenElement(element, styleOf)) {
+    // 行内公式：纯 SVG 公式没有普通文本，只要节点非空就要判为承载文字（否则原文公式
+    // 在仅译文模式下会留在原位与译文里的公式重复显示，还原时也会漏搬）。
+    if (isInlineMathElement(element, styleOf)) {
+      return element.childNodes.length > 0 || (element.textContent ?? '').trim() !== '';
+    }
+    return (element.textContent ?? '').trim() !== '';
+  }
+  if (isSkippedForText(element)) return false;
   if (isBlockBoundary(element, styleOf, 0)) return false;
-  return inlineText(element, styleOf) !== '';
+  // tokenize 开启时，行内包裹（如 `<em><span class="katex">x</span></em>`）内部只含 token 也属于本段，
+  // 必须判为承载文字，否则仅译文模式下 `hideOriginals` 会把它留在原位导致公式/代码重复出现。
+  return inlineText(element, styleOf, tokenize ? [] : undefined) !== '';
 }
 
-function isSkippable(element: Element): boolean {
+function isSkippable(element: Element, skipChrome = false): boolean {
   if (hasSkipTag(element)) return true;
   // 可编辑区域整棵子树都不采：用户没写完的草稿不上传到外部翻译接口（见 isEditable）。
   if (isEditable(element)) return true;
+  // 数学公式（块级公式整块跳过；行内公式绝不作为独立段落下钻）。
+  if (isMathElement(element)) return true;
+  // 整页模式跳过页面框架噪音（按设置开关打开；缺省 false，保持直接调用的历史行为）。
+  if (skipChrome && isPageChromeElement(element)) return true;
   if (element.hasAttribute('data-jy-translated')) return true;
   // 插件自己注入的译文宿主，避免二次翻译。
   if (element.closest('[data-jy-root]')) return true;
@@ -524,7 +714,7 @@ function rootElements(root: ParentNode): Element[] {
  * 这两类标记由渲染器的 `restore()` 统一清除。
  */
 export function collectSegments(root: ParentNode, options: ExtractorOptions): ExtractedSegment[] {
-  return collectFrom(rootElements(root), options);
+  return collectFrom(rootElements(narrowRoot(root, options.scope)), options);
 }
 
 /**
@@ -539,7 +729,31 @@ export function collectSegments(root: ParentNode, options: ExtractorOptions): Ex
  * 这正是增量层「只扫新增节点/混合父容器」敢按节点逐个调用的底气。
  */
 export function collectSegmentsWithin(element: Element, options: ExtractorOptions): ExtractedSegment[] {
-  return collectFrom([element], options);
+  return collectFrom([narrowWithin(element, options.scope)], options);
+}
+
+/**
+ * `scope` 的生效条件（`collectSegments` 用）：必须是 `root` 的后代、且还在文档里。
+ *
+ * 两个条件都在防同一类事故：拿着一棵**已经不在页面上**的子树采段，产出的段落渲染时无处可挂
+ * （`renderer.mount()` 会把宿主插进那个游离节点），用户看到的是"翻译没反应"而页面上多了一堆
+ * 看不见的标记。判不了就退回整页——多翻一点是可接受的失败方向。
+ */
+function narrowRoot(root: ParentNode, scope: Element | undefined): ParentNode {
+  if (scope === undefined) return root;
+  if (!scope.isConnected) return root;
+  const container = root as unknown as Node;
+  if (typeof container.contains !== 'function') return root;
+  if (container !== scope && !container.contains(scope)) return root;
+  return scope;
+}
+
+/** `collectSegmentsWithin` 的同一份判据：`scope` 必须是这棵子树里的节点，否则沿用 `element`。 */
+function narrowWithin(element: Element, scope: Element | undefined): Element {
+  if (scope === undefined) return element;
+  if (!scope.isConnected) return element;
+  if (scope !== element && !element.contains(scope)) return element;
+  return scope;
 }
 
 function collectFrom(roots: Element[], options: ExtractorOptions): ExtractedSegment[] {
@@ -548,6 +762,8 @@ function collectFrom(roots: Element[], options: ExtractorOptions): ExtractedSegm
   const marked = new Set<Element>();
   // 只分析不落笔（见 ExtractorOptions.readOnly）：判定流程一个字都不改，只是不写标记、不产出段落。
   const readOnly = options.readOnly === true;
+  // 整页模式跳过页面框架：缺省按 false（旧单测与金标准基线不受破坏）。
+  const skipChrome = options.skipPageChrome === true;
 
   const markTranslated = (element: Element): void => {
     if (readOnly) return;
@@ -557,15 +773,31 @@ function collectFrom(roots: Element[], options: ExtractorOptions): ExtractedSegm
   };
 
   /** 返回是否真的产出了一段：调用方靠它决定要不要把元素标记成「已处理」。 */
-  const push = (element: Element, text: string, anchor: SegmentAnchor, textRun: boolean): boolean => {
-    if (!isTranslatableText(text)) return false;
+  const push = (
+    element: Element,
+    text: string,
+    anchor: SegmentAnchor,
+    textRun: boolean,
+    tokens?: InlineToken[],
+    keepOriginalLinks = false,
+  ): boolean => {
+    // 边界编号不能让 URL、结构记号或纯代码段变成可翻译文本。
+    const visible = tokens?.some((token) => token.kind === 'link')
+      ? normalizeText(text.replace(new RegExp(PLACEHOLDER_RE.source, 'g'), ''))
+      : text;
+    if (!isTranslatableText(visible)) return false;
+    // 纯数学公式段落（例如两个行内公式中间只夹符号/空白）：剥离占位符后没有自然语言文字，直接跳过不送翻。
+    if (tokens !== undefined && tokens.length > 0 && tokens.every((token) => token.kind === 'math')) {
+      const stripped = normalizeText(text.replace(new RegExp(PLACEHOLDER_RE.source, 'g'), ' '));
+      if (!isTranslatableText(stripped)) return false;
+    }
     // 整段就是一个 `<caption>` / URL / 邮箱 / CSS 属性名 ⇒ 它不是散文，翻出来是废的。
     // 放在 shouldSkip **之前**：那条判据管的是"像不像目标语言"，而记号在任何目标语言下
     // 都不该送出去（且它在日文页面上会被整轮关闭，不能指望它挡这个）。
-    if (isStructureToken(text)) return false;
-    if (options.shouldSkipText?.(text)) return false;
+    if (isStructureToken(visible)) return false;
+    if (options.shouldSkipText?.(visible)) return false;
     // 页面级判定为"本页含假名"时，本轮关闭"看起来已是目标语言"的跳过（见 ExtractorOptions）。
-    if (shouldSkip(text, options.targetLang, { allowSameScriptSkip: !options.pageHasKana })) return false;
+    if (shouldSkip(visible, options.targetLang, { allowSameScriptSkip: !options.pageHasKana })) return false;
 
     const id = `jy-${segments.length + 1}-${Math.random().toString(36).slice(2, 8)}`;
     if (!readOnly) element.setAttribute('data-jy-id', id);
@@ -577,6 +809,10 @@ function collectFrom(roots: Element[], options: ExtractorOptions): ExtractedSegm
       anchor,
     };
     if (textRun) segment.textRun = true;
+    if (keepOriginalLinks) segment.keepOriginalLinks = true;
+    // 只有"真的分词了"才挂 tokens：整块代码 / 预算超限 / 开关关闭三种情况都没有这一项，
+    // 渲染端于是只需判 `segment.tokens === undefined`（见 ExtractedSegment.tokens 的注释）。
+    if (tokens !== undefined && tokens.length > 0) segment.tokens = tokens;
     segments.push(segment);
     return true;
   };
@@ -595,7 +831,23 @@ function collectFrom(roots: Element[], options: ExtractorOptions): ExtractedSegm
     interface TextRun {
       /** 这段文本之后的下一个兄弟节点在 `element.childNodes` 里的下标（即本运行的结束位置）。 */
       after: number;
+      /**
+       * 段文本，**含**占位符（行内 token 的位置上就是 `{{n}}`）。
+       * 只有"本段真的分词"时才会被送翻（见 {@link emit} 的预算闸）。
+       */
       text: string;
+      /**
+       * 同一段的**另一份**文本：不含任何 token（v0.1.0 的口径）。
+       *
+       * 为什么必须两份：占位符不只是"多出来的字符"，它还吃掉了拼接处的分隔符判定——
+       * `Call<code>x</code>now` 带占位符是 `Call{{1}}now`（`{` 不是词字符 ⇒ 不补空格），
+       * 而不分词时 v0.1.0 拼的是 `Call` + `now` ⇒ `Call now`。只在超预算/关开关时才用这份，
+       * 那时候必须与 v0.1.0 **逐字相同**，所以不能靠"把占位符删掉"倒推。
+       */
+      plain: string;
+      /** 本段登记到的行内 token（`{{n}}` 的 n 与 {@link InlineToken.index} 对应，从 1 起算）。 */
+      tokens: InlineToken[];
+      keepOriginalLinks?: boolean;
     }
     const runs: TextRun[] = [];
     /** 当前这段文本：{@link appendText} 一次都没跑过时为 undefined。 */
@@ -603,6 +855,8 @@ function collectFrom(roots: Element[], options: ExtractorOptions): ExtractedSegm
     /** 强制下一个文本片段另起一段（`<br>` 这样的硬边界）。 */
     let breakRun = false;
     let hasLineBreak = false;
+    /** 行内 token 开关（见 {@link ExtractorOptions.inlineTokenEnabled}）：关掉即逐字 v0.1.0。 */
+    const tokenize = options.inlineTokenEnabled !== false;
 
     /**
      * 这一段文本之后的下一个兄弟节点；走到容器末尾就是 null（追加到末尾）。
@@ -619,19 +873,51 @@ function collectFrom(roots: Element[], options: ExtractorOptions): ExtractedSegm
       return null;
     };
 
-    const appendText = (piece: string, after: number): void => {
-      if (piece === '') return;
+    /** 取（必要时先建）当前这段文本。建空段是安全的：空段在 {@link emit} 里产不出段落。 */
+    const ensureRun = (after: number): TextRun => {
       if (run === undefined || breakRun) {
         // 同一落点的相邻块合成一段（`Hello <b>bold</b> world` 仍是一段）；
         // 落点不同（夹着块级边界）或遇到硬边界就另起一段。
-        run = { after, text: '' };
+        run = { after, text: '', plain: '', tokens: [] };
         breakRun = false;
         runs.push(run);
       }
       run.after = after;
-      // 分隔符只在拼接处补，而且只在两侧都是词字符时才补。
-      run.text = needsSeparator(run.text, piece) ? `${run.text} ${piece}` : `${run.text}${piece}`;
+      return run;
     };
+
+    /** 分隔符只在拼接处补，而且只在两侧都是词字符时才补。 */
+    const join = (acc: string, piece: string): string =>
+      needsSeparator(acc, piece, run?.tokens) ? `${acc} ${piece}` : `${acc}${piece}`;
+
+    const appendText = (piece: string, plain: string, after: number): void => {
+      if (piece === '' && plain === '') return;
+      const target = ensureRun(after);
+      target.text = join(target.text, piece);
+      target.plain = join(target.plain, plain);
+    };
+
+    /**
+     * 登记一个行内 token：占位符进段文本，token 进本段的登记表；`plain` **不动**
+     * （v0.1.0 的口径里这个词根本不存在）。
+     *
+     * 返回 null（不是 token / 文本为空）时什么都不做 ⇒ 退回"整块跳过"，与 v0.1.0 一致。
+     */
+    const appendToken = (child: Element, after: number): void => {
+      // 索引按**当前这段**已有的 token 数往下排：段与段之间的编号互不干涉（每段单独送翻），
+      // 但同一段内必须连续且从 1 起算，否则渲染端按编号找不到 token。
+      const next = (run?.tokens.length ?? 0) + 1;
+      const token = extractToken(child, styleOf, next);
+      if (token === null) return;
+      const target = ensureRun(after);
+      target.text = join(target.text, tokenPlaceholder(token.index));
+      target.tokens.push(token);
+    };
+
+    /** 预算闸（T1 验收 6）：整段分词的前提，不是"超了就截掉几个"。 */
+    const withinBudget = (tokens: readonly InlineToken[]): boolean =>
+      tokens.length <= MAX_TOKENS_PER_SEGMENT &&
+      tokens.every((token) => token.kind === 'math' || token.text.length <= MAX_TOKEN_TEXT);
 
     const emit = (): void => {
       if (hidden) {
@@ -646,17 +932,22 @@ function collectFrom(roots: Element[], options: ExtractorOptions): ExtractedSegm
       const whole = wholeElementEligible && runs.length === 1 && !hasLineBreak;
       let pushed = false;
       for (const item of runs) {
+        // 链接边界不消耗代码预算（目录可能有很多链接）。不能保留全部时原段不动。
+        const content = item.tokens.filter((token) => token.kind !== 'link');
+        const tokenized = item.tokens.length > 0 && withinBudget(content);
+        if (!tokenized && content.length !== item.tokens.length) continue;
         // 只折叠空白并去掉段首尾的空格：标记之间该不该有空格，拼接时已经判过了。
-        const text = normalizeText(item.text);
+        const text = normalizeText(tokenized ? item.text : item.plain);
         if (text === '') continue;
+        const tokens = tokenized ? item.tokens : undefined;
         if (whole) {
           // 只有「整个元素就是这一段文本」才可以就地替换：多一个块级子元素或 <br> 都不行。
           const replaceable = element.childElementCount === 0;
-          pushed = push(element, text, { kind: 'auto' }, !replaceable) || pushed;
+          pushed = push(element, text, { kind: 'auto' }, !replaceable, tokens, item.keepOriginalLinks) || pushed;
         } else {
           // 松散文本段：落点显式给出，否则渲染器只能猜（恒取第一个块级子元素之前），
           // `<div>Intro<p>Body</p>Outro</div>` 的 Outro 译文就会跑到 Body 原文上面去。
-          pushed = push(element, text, { kind: 'before', node: anchorNodeAfter(item.after) }, true) || pushed;
+          pushed = push(element, text, { kind: 'before', node: anchorNodeAfter(item.after) }, true, tokens, item.keepOriginalLinks) || pushed;
         }
       }
       runs.length = 0;
@@ -677,12 +968,33 @@ function collectFrom(roots: Element[], options: ExtractorOptions): ExtractedSegm
         // 折叠空白但不 trim：首尾空白是原文的分隔信息，交给 needsSeparator 判断。
         const text = collapseSpaces(child.nodeValue ?? '');
         if (text === '') continue;
-        appendText(text, index);
+        appendText(text, text, index);
         continue;
       }
       if (child.nodeType !== Node.ELEMENT_NODE) continue;
       const childElement = child as Element;
-      if (isSkippedForText(childElement)) continue;
+      if (skipChrome && isPageChromeElement(childElement)) {
+        // 页面框架噪音整棵子树跳过、不下钻；仅在混合容器（非整元素段）下切分前后松散文本，
+        // 避免行内噪音节点把整元素段意外截成多段导致 `whole` 错判。
+        if (!wholeElementEligible) {
+          emit();
+          run = undefined;
+        }
+        continue;
+      }
+      if (isBlockMathElement(childElement, styleOf)) {
+        // 块级公式整块跳过，且作为松散文本的硬边界：先把公式前面的文本落位在公式之前，再继续扫公式之后的文本。
+        emit();
+        run = undefined;
+        continue;
+      }
+      if (isSkippedForText(childElement)) {
+        // 行内 token（句子里的 `<code>` / `<kbd>` / `<samp>`）：不整块跳过，换成占位符进段。
+        // 整块代码（`<pre>` 里的、块级 display 的）、可编辑区域、插件宿主都不算，
+        // 它们继续走"跳过"（见 inline-token.ts 的 isTokenElement 四道闸）。
+        if (tokenize && !isHidden(childElement, styleOf)) appendToken(childElement, index);
+        continue;
+      }
       if (childElement.nodeName === 'BR') {
         // 硬换行：不跨段，否则 "1 Main St<br>Springfield" 会被粘成一个非词。
         // `index` 已经越过它，所以上一段的落点就是它本身——译文留在本行末尾。
@@ -701,24 +1013,38 @@ function collectFrom(roots: Element[], options: ExtractorOptions): ExtractedSegm
       // 隐藏的行内子元素既不并入文本、也不成段：display:none / aria-hidden 里的内容
       // （未发布草稿、折叠面板、A/B 变体）不该被送到用户自己付费的翻译 API。
       if (isHidden(childElement, styleOf)) continue;
-      const text = inlineText(childElement, styleOf);
+      // 行内子元素里的 token（`<b><code>x</code></b>`）：token 直接登记进当前这段，
+      // 所以先确保这段存在（空段不产段落，见 ensureRun）。
+      const target = tokenize ? ensureRun(index) : undefined;
+      const text = inlineText(childElement, styleOf, target?.tokens, skipChrome);
       if (text === '') continue;
-      appendText(text, index);
+      // 需要 `plain`（不含 token 的那一份）时再走一遍：只在真的登记到 token 时才付出这次遍历。
+      const plain =
+        target !== undefined && target.tokens.length > 0
+          ? inlineText(childElement, styleOf, undefined, skipChrome)
+          : text;
+      appendText(text, plain, index);
+      if (!tokenize && (childElement.matches('a[href]') || childElement.querySelector('a[href]'))) {
+        ensureRun(index).keepOriginalLinks = true;
+      }
     }
 
     emit();
   };
 
   const visitBlock = (element: Element, ancestorHidden: boolean): void => {
-    if (isSkippable(element)) return;
+    if (isSkippable(element, skipChrome)) return;
 
     const hidden = ancestorHidden || isHidden(element, styleOf);
-    const blocks = Array.from(element.children).filter(
+    const children = Array.from(element.children);
+    const blocks = children.filter(
       (child) => !isSkippedForText(child) && isBlockBoundary(child, styleOf, 0),
     );
     const boundaries = new Set(blocks);
+    // 块级公式虽然走跳过、不下钻，但它视觉上把容器的直接文本劈成前后两段，不能按 wholeElement 粘成一段。
+    const hasBlockMathChild = children.some((child) => isBlockMathElement(child, styleOf));
 
-    if (blocks.length === 0) {
+    if (blocks.length === 0 && !hasBlockMathChild) {
       // 整块没有任何块级边界 → 这就是最内层的文本块，整块作为一段（块内含 <br> 时按 <br> 切分）。
       if (hidden) return;
       visitContent(element, false, true, boundaries);

@@ -159,13 +159,7 @@ export interface IncrementalDeps {
    */
   stats?: StatsDeps;
   /**
-   * 把新段落送进**现有**的批次/并发/缓存链路（planBatches + runPool + sendToBackground）。
-   * 两条硬契约（自变更防护窗口的收口方式依赖它们）：
-   * 1. 所有页面写入（挂宿主、搬原文）**必须在第一个 await 之前同步完成**——本函数的同步段
-   *    跑在观察者 disconnect 的窗口里，异步段只写 Shadow DOM（childList 看不到，天然安全）
-   *    与 `[data-jy-root]` 子树内的属性（回调的属性排除挡下，见下）；
-   * 2. 永远 resolve、不要 reject——逐段失败在链路内部已经收敛成失败态，抛出来只会让观察者
-   *    这一轮烂尾。防御性地，这里也会兜住违约的 reject。
+   * 注册新段落。视口调度器会异步挂载，观察回调过滤插件自己的节点。
    */
   translate(segments: ExtractedSegment[]): Promise<void>;
 }
@@ -217,7 +211,7 @@ const OBSERVE_OPTIONS: MutationObserverInit = {
   childList: true,
   subtree: true,
   attributes: true,
-  attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'inert'],
+  attributeFilter: ['open', 'class', 'style', 'hidden', 'aria-hidden', 'inert'],
 };
 
 /**
@@ -416,6 +410,10 @@ export function createIncrementalObserver(deps: IncrementalDeps): IncrementalObs
 
   function teardown(): void {
     enabled = false;
+    if (listenersAttached) {
+      for (const type of INTERACTION_EVENTS) document.removeEventListener(type, onInteraction, true);
+      listenersAttached = false;
+    }
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
@@ -546,7 +544,11 @@ export function createIncrementalObserver(deps: IncrementalDeps): IncrementalObs
     }
     for (const record of records) {
       if (record.type === 'childList') {
-        for (const node of Array.from(record.addedNodes)) pendingNodes.add(node);
+        if (record.target.nodeType === 1 && (record.target as Element).closest('[data-jy-root]')) continue;
+        for (const node of Array.from(record.addedNodes)) {
+          if (node.nodeType === 1 && (node as Element).hasAttribute('data-jy-root')) continue;
+          pendingNodes.add(node);
+        }
         continue;
       }
       // —— 属性记录：只做**不进样式解析**的廉价排除，可见性判定留到轮内。
@@ -561,7 +563,7 @@ export function createIncrementalObserver(deps: IncrementalDeps): IncrementalObs
       if ((target as Element).closest('[data-jy-root]') !== null) continue;
       pendingAttrTargets.add(target as Element);
     }
-    if (!enabled) return;
+    if (!enabled || (!pendingNodes.size && !pendingAttrTargets.size)) return;
     if (processing) {
       // 一轮在飞：变动已经收进两个待办集，标个记号等它跑完接着扫——不丢、也不并发。
       dirty = true;
@@ -684,12 +686,12 @@ export function createIncrementalObserver(deps: IncrementalDeps): IncrementalObs
         let round: Promise<void> = Promise.resolve();
         if (take.length > 0) {
           try {
-            // 契约：同步完成全部 DOM 写入后返回 promise（见 IncrementalDeps.translate）。
             round = deps.translate(take);
           } catch {
             round = Promise.resolve(); // 违约的同步抛错：这一轮认栽，观察者不能死在这。
           }
         }
+        if (!enabled) return;
         observer.takeRecords(); // 丢弃防护窗口期间攒下的（我们自己的写入）记录。
         observer.observe(resolveObserveRoot(), OBSERVE_OPTIONS); // 恢复监听：异步阶段新来的页面变动进下一轮。
 
@@ -733,7 +735,7 @@ export function createIncrementalObserver(deps: IncrementalDeps): IncrementalObs
       pendingAttrTargets = new Set();
       queued = [];
       dirty = false;
-      // 交互重扫的节流基准**不**跨轮重置：还原→再翻译（Alt+T 连按）之后立刻点击，
+      // 交互重扫的节流基准**不**跨轮重置：还原→再翻译（Alt+W 连按）之后立刻点击，
       // 上一轮刚跑过的那次重扫仍然算数——重扫的成本挂在页面上，不挂在某一轮翻译上。
       pendingInteractionRescan = false;
       for (const segment of alreadyTranslated) claimProcessed(segment);
@@ -741,11 +743,6 @@ export function createIncrementalObserver(deps: IncrementalDeps): IncrementalObs
       enabled = true;
       // 用户交互的整页重扫监听：与观察者同生，由 `enabled` 决定响不响应（见 onInteraction）。
       attachInteractionListeners();
-      // 首轮挂载发生在 enable **之前**，我们的写入不会生成变动记录；
-      // 从这里起页面新长出来的内容才进防抖队列（整页翻译还在飞时到达的也一样——
-      // 异步阶段我们的 light DOM 写入只有两类：`[data-jy-root]` 子树内的 span 搬运与
-      // 它的 style.display（回调的属性排除一票否决），以及属性名单外的 data-jy-* 标记
-      // （attributeFilter 连记录都不生成）；Shadow DOM 更是根本看不见，互不污染）。
       observer.disconnect();
       observer.takeRecords();
       observer.observe(resolveObserveRoot(), OBSERVE_OPTIONS);

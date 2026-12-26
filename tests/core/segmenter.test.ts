@@ -82,6 +82,30 @@ describe('splitBySentence', () => {
     expect(splitBySentence(text, 5).join('')).toBe(text);
   });
 
+  /**
+   * 切点落在代理对中间（emoji 占两个码元）。`slice` 按码元切，不设防就会把 😀 劈成
+   * 一个孤立高位代理 + 一个孤立低位代理；`joinPieces` 对非 CJK 目标用空格拼，那对代理
+   * 再也拼不回去——送出去的是乱码，译回来的句子中间多一块豆腐。
+   */
+  const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+  it('硬切不劈开代理对：切点落进 emoji 时退一个码元', () => {
+    // 199 个 'a' + 😀 ⇒ 第 200 个码元正是 emoji 的高位代理。
+    const text = `${'a'.repeat(199)}😀${'b'.repeat(10)}`;
+    const pieces = splitBySentence(text, 200);
+
+    expect(pieces.join('')).toBe(text);
+    for (const piece of pieces) expect(piece).not.toMatch(LONE_SURROGATE);
+    // 退了一个码元，所以第一片是 199 而不是 200。
+    expect(pieces[0]).toBe('a'.repeat(199));
+  });
+
+  it('maxLen 退化到 1 且文本以 emoji 开头：不死循环，也不劈开', () => {
+    const pieces = splitBySentence('😀😀', 1);
+    expect(pieces.join('')).toBe('😀😀');
+    for (const piece of pieces) expect(piece).not.toMatch(LONE_SURROGATE);
+  });
+
   it('maxLen 非法时报错而不是死循环', () => {
     expect(() => splitBySentence('abc', 0)).toThrow(RangeError);
     expect(() => splitBySentence('abc', -1)).toThrow(RangeError);

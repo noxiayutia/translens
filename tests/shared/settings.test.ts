@@ -1,15 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  AUTO_TRANSLATE_HINT_KEY,
   CURRENT_VERSION,
   DEFAULT_SETTINGS,
   LEGACY_PROFILE_ID,
+  SELECT_ENGINE_PROBLEM,
   NO_ENGINE_PROBLEM,
   NO_MODEL_PROBLEM,
   PROVIDER_PRESETS,
   SETTINGS_KEY,
   UNKNOWN_KIND_PROBLEM,
+  buildAutoTranslateHint,
   createProfileId,
   firstUsableProfileId,
+  isEngineReady,
+  parseAutoTranslateHint,
   isAllowedBaseUrl,
   loadSettings,
   loadUiSettings,
@@ -18,6 +23,7 @@ import {
   saveSettings,
   type EngineProfile,
 } from '../../src/shared/settings';
+import { TranslationCache } from '../../src/core/cache';
 import { MemoryStorage } from '../helpers/memory-storage';
 import { openAiCompatEngine } from '../../src/engines/openai-compat';
 
@@ -40,9 +46,11 @@ describe('mergeSettings', () => {
     expect(mergeSettings({})).toEqual(DEFAULT_SETTINGS);
     expect(DEFAULT_SETTINGS.engineId).toBe('');
     expect(DEFAULT_SETTINGS.profiles).toEqual([]);
-    // `CURRENT_VERSION` 是**字面**钉住的：迁移的版本闸门、`saveSettings` 的防降级、README 的
-    // 升级说明都靠这个数字，改它必须是有意识的动作（不是"跟着某个常量一起漂"）。
-    expect(CURRENT_VERSION).toBe(6);
+    // `CURRENT_VERSION` 曾经在这里钉成字面值（理由是"改它必须是有意识的动作"）。T5 起改成
+    // **下限**断言：抬版点是硬约束（T5 写 7、T4 在其上写 8），钉死字面值会让每一次合法抬版都变红，
+    // 而"两个分支各自写 7"恰恰是这一批最容易出的错。这里保住的牙是**不许回退**：谁把版本号改小
+    // 或者删成 0，当场红。字面值本身由迁移用例（读 v5 数据 → 版本抬到当前版本）间接钉着。
+    expect(CURRENT_VERSION).toBeGreaterThanOrEqual(7);
   });
 
   /**
@@ -308,7 +316,7 @@ describe('档案解析：resolveEngine 是唯一一处「engineId → 引擎 + �
       const resolved = resolveEngine({ engineId, profiles: [profile()] });
       expect(resolved.engine).toBeNull();
       expect(resolved.config).toEqual({});
-      expect(resolved.problem).toBe(NO_ENGINE_PROBLEM);
+      expect(resolved.problem).toBe(SELECT_ENGINE_PROBLEM);
     }
   });
 
@@ -1136,7 +1144,7 @@ describe('单元 F 第 2 步：v5 → v6 只抬版本号，kind 由读入口补�
    * → 第二条红（读出来会是 `undefined`，而 `resolveEngine` 会把它判成"类型不认识"，
    * 全体 v5 老用户一夜之间翻不动页）。
    */
-  it('读一份 v5 数据：版本号抬到 6，缺失的 kind 由读入口补成 openai-compat', async () => {
+  it('读一份 v5 数据：版本号抬到当前版本，缺失的 kind 由读入口补成 openai-compat', async () => {
     const area = new MemoryStorage();
     await area.set({
       [SETTINGS_KEY]: {
@@ -1146,7 +1154,7 @@ describe('单元 F 第 2 步：v5 → v6 只抬版本号，kind 由读入口补�
       },
     });
     const settings = await loadSettings(area);
-    expect(settings.version).toBe(6);
+    expect(settings.version).toBe(CURRENT_VERSION);
     expect(settings.profiles[0].kind).toBe('openai-compat');
     expect(settings.engineId).toBe('p1');
   });
@@ -1205,15 +1213,180 @@ describe('单元 F 第 2 步：v5 → v6 只抬版本号，kind 由读入口补�
    * 脏形状的容忍现在只住在读入口（`pickProfiles` / `pickKind`）。
    * 牙：`pickKind` 改成对非字符串抛错，或 `pickProfiles` 不再挡非数组，这里红。
    */
-  it('profiles 缺失 / 非数组 / 装着非对象时读入口不抛，版本仍抬到 6', async () => {
+  it('profiles 缺失 / 非数组 / 装着非对象时读入口不抛，版本仍抬到当前版本', async () => {
     for (const raw of [undefined, 'nope', [null, 3, 'x'], [{ id: 'p1' }]]) {
       const area = new MemoryStorage();
       await area.set({
         [SETTINGS_KEY]: raw === undefined ? { version: 5, engineId: 'p1' } : { version: 5, engineId: 'p1', profiles: raw },
       });
-      await expect(loadSettings(area)).resolves.toMatchObject({ version: 6 });
+      await expect(loadSettings(area)).resolves.toMatchObject({ version: CURRENT_VERSION });
     }
   });
 });
 
 
+
+// ---------------------------------------------------------------------------
+// v6 → v7：`cacheTtlDays`（T5 验收 8①②③）
+//
+// v7 唯一的新字段是缓存保留天数。**没有迁移代码**（与 v6 的 `kind` 同一种处置）：缺字段由
+// `mergeSettings` 兜底成 30，语义写死在 `Settings.cacheTtlDays` 的注释里——"缺字段 = 30 天，
+// 不是永久"。这一组用例守的正是这句话，以及"迁移不吞既有字段"。
+//
+// 版本号**不钉字面值**：T5 期间是 7、T4 合入后是 8。钉死必然在 T4 合入时变红，而那时红的
+// 是一条与 T4 无关的用例——最容易被顺手改成 `8` 的地方，也是最容易连带把别的断言一起放松的地方。
+// ---------------------------------------------------------------------------
+describe('迁移 v6 → v7：缓存保留天数', () => {
+  it('（验收 8①）v6 存储没有 cacheTtlDays ⇒ 读回 30（缺字段不是"永久"）', async () => {
+    const area = new MemoryStorage();
+    await area.set({
+      [SETTINGS_KEY]: { version: 6, engineId: '', profiles: [], cacheMaxEntries: 800 },
+    });
+
+    const settings = await loadSettings(area);
+
+    expect(settings.cacheTtlDays).toBe(30);
+    // 同一批的其它字段不许被重置：升级不该把用户的上限拨回默认。
+    expect(settings.cacheMaxEntries).toBe(800);
+  });
+
+  it('（验收 8②）cacheTtlDays: 0 ⇒ 读回 0，且按它构造的缓存不按时间淘汰', async () => {
+    const area = new MemoryStorage();
+    await area.set({ [SETTINGS_KEY]: { version: 6, cacheTtlDays: 0 } });
+    const settings = await loadSettings(area);
+    expect(settings.cacheTtlDays).toBe(0);
+
+    // 端到端接线：设置里的 0 传到 `TranslationCache` 之后，31 天前的条目一条都不许删。
+    // 单看任何一边都证明不了这条——cache.test.ts 证明"0 不淘汰"，这里证明"0 真的传下去了"。
+    const now = 1_700_000_000_000;
+    const day = 86_400_000;
+    await area.set({
+      'jt:old-a': { v: '旧译文一', t: now - 31 * day },
+      'jt:old-b': { v: '旧译文二', t: now - 400 * day },
+    });
+    const cache = new TranslationCache(area, settings.cacheMaxEntries, () => now, settings.cacheTtlDays);
+    await cache.prune();
+    expect(await cache.count()).toBe(2);
+    expect((await cache.getMany(['old-a'])).get('old-a')).toBe('旧译文一');
+  });
+
+  it('（验收 8③）v6 形状含 siteRules ⇒ action 字面值与条数一字不变（迁移不吞规则）', async () => {
+    const rules = [
+      { pattern: 'example.com', action: 'never' },
+      { pattern: 'docs.example.org', action: 'translate' },
+    ];
+    const area = new MemoryStorage();
+    await area.set({
+      [SETTINGS_KEY]: {
+        version: 6,
+        displayMode: 'bilingual',
+        engineId: 'p1',
+        profiles: [{ id: 'p1', label: 'a', kind: 'openai-compat', baseUrl: 'https://api.deepseek.com/v1', models: ['m'], activeModel: 'm', apiKey: 'k' }],
+        siteRules: rules,
+      },
+    });
+
+    const settings = await loadSettings(area);
+
+    expect(settings.siteRules).toHaveLength(2);
+    // 字面值逐个比：`'never'` 被写成 `'off'` 之类的漂移只有这样才能发现。
+    expect(settings.siteRules.map((rule) => [rule.pattern, rule.action])).toEqual([
+      ['example.com', 'never'],
+      ['docs.example.org', 'translate'],
+    ]);
+    // 顺带钉住"迁移没动其它字段"：显示模式是用户选过的，不该被 v1 那条迁移误伤。
+    expect(settings.displayMode).toBe('bilingual');
+    expect(settings.profiles).toHaveLength(1);
+  });
+
+  it('非法保留天数（45 / 字符串 / null）一律落回 30，不写进设置', () => {
+    for (const raw of [45, '30', null, true, Number.NaN]) {
+      expect(mergeSettings({ cacheTtlDays: raw }).cacheTtlDays).toBe(30);
+    }
+    // 四个合法值原样保留（0 是"永久"，不是"缺字段"）。
+    for (const ok of [7, 30, 90, 0]) {
+      expect(mergeSettings({ cacheTtlDays: ok }).cacheTtlDays).toBe(ok);
+    }
+  });
+});
+
+/**
+ * 自动翻译的**小键**：内容脚本在页面加载时只读它（T2 的惰性化不允许读整份设置）。
+ * 三个判据：写的时候与设置同一次落盘、压出来的字段刚好够判定、读回来形状不对就当没开。
+ */
+describe('自动翻译的提示键（AUTO_TRANSLATE_HINT_KEY）', () => {
+  function profile(over: Partial<EngineProfile> = {}): EngineProfile {
+    return {
+      id: 'p1',
+      label: '主',
+      kind: 'openai-compat',
+      baseUrl: 'https://api.example.com/v1',
+      models: ['m'],
+      activeModel: 'm',
+      apiKey: 'sk-test',
+      ...over,
+    };
+  }
+
+  it('saveSettings 与设置**同一次**写：小键里只有判定字段，没有任何凭据', async () => {
+    const area = new MemoryStorage();
+    await saveSettings(
+      mergeSettings({
+        engineId: 'p1',
+        profiles: [profile()],
+        autoTranslateDelay: 7,
+        siteRules: [
+          { pattern: 'example.com', action: 'translate' },
+          { pattern: 'news.example.com', action: 'never' },
+          { pattern: 'blog.example.com', action: 'content-only' },
+        ],
+      }),
+      area,
+    );
+
+    const stored = await area.get([AUTO_TRANSLATE_HINT_KEY]);
+    expect(stored[AUTO_TRANSLATE_HINT_KEY]).toEqual({
+      delay: 7,
+      // 作用域类动作不进小键：它们与"要不要自动翻"无关。
+      rules: [
+        { pattern: 'example.com', action: 'translate' },
+        { pattern: 'news.example.com', action: 'never' },
+      ],
+      engineReady: true,
+    });
+    // 序列化出来不许带 Key：小键是内容脚本会读的东西。
+    expect(JSON.stringify(stored[AUTO_TRANSLATE_HINT_KEY])).not.toContain('sk-test');
+  });
+
+  it('isEngineReady：没选档案 / 档案不在 / 模型为空 都不算配好', () => {
+    const settings = mergeSettings({ engineId: 'p1', profiles: [profile()] });
+    expect(isEngineReady(settings)).toBe(true);
+    expect(isEngineReady(mergeSettings({ engineId: '', profiles: [profile()] }))).toBe(false);
+    expect(isEngineReady(mergeSettings({ engineId: 'nope', profiles: [profile()] }))).toBe(false);
+    expect(isEngineReady(mergeSettings({ engineId: 'p1', profiles: [profile({ activeModel: '  ' })] }))).toBe(false);
+  });
+
+  it('buildAutoTranslateHint 直接吃设置，形状与小键一致', () => {
+    const settings = mergeSettings({ autoTranslateDelay: 3, siteRules: [{ pattern: 'a.com', action: 'never' }] });
+    expect(buildAutoTranslateHint(settings)).toEqual({
+      delay: 3,
+      rules: [{ pattern: 'a.com', action: 'never' }],
+      engineReady: false,
+    });
+  });
+
+  it('parseAutoTranslateHint：坏形状一律当"没开"，不猜默认值', () => {
+    expect(parseAutoTranslateHint(undefined)).toBeNull();
+    expect(parseAutoTranslateHint(null)).toBeNull();
+    expect(parseAutoTranslateHint({})).toBeNull();
+    expect(parseAutoTranslateHint({ delay: 3 })).toBeNull();
+    expect(parseAutoTranslateHint({ delay: Number.NaN, rules: [], engineReady: true })).toBeNull();
+    expect(parseAutoTranslateHint({ delay: 3, rules: 'nope', engineReady: true })).toBeNull();
+    expect(parseAutoTranslateHint({ delay: 3, rules: [{ pattern: 'a.com', action: 'explode' }], engineReady: true })).toBeNull();
+    expect(parseAutoTranslateHint({ delay: 3, rules: [{ pattern: 'a.com', action: 'translate' }], engineReady: true })).toEqual({
+      delay: 3,
+      rules: [{ pattern: 'a.com', action: 'translate' }],
+      engineReady: true,
+    });
+  });
+});

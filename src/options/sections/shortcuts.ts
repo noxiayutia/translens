@@ -114,7 +114,7 @@ function bindSwitch(ctx: SectionContext, input: HTMLInputElement, field: Feature
 export const shortcutsSection: Section = {
   id: 'shortcuts',
   title: '快捷翻译',
-  aliases: ['悬停', '划词', '快捷键', '右键菜单', 'Alt+T', 'Alt+Shift', '开关'],
+  aliases: ['悬停', '划词', '快捷键', '右键菜单', 'Alt+W', 'Alt+Shift', '开关'],
 
   bind(ctx: SectionContext): void {
     bindSwitch(ctx, hoverSwitch, 'hoverTranslate', '悬停翻译');

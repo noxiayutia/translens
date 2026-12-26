@@ -525,3 +525,112 @@ describe('TieredCache', () => {
     expect((await tiered.getMany(['x'])).size).toBe(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// TTL：保留天数（T5 验收 5 / 8②）
+//
+// 语义是**闲置**天数，不是"写入后 N 天"：`t` 是最后写入/**命中**时间（命中后每 5 秒刷新，
+// 见 `src/core/cache.ts` 的 `REFRESH_INTERVAL_MS`），所以"常看的段落"不会被按存龄砍掉。
+// 淘汰只发生在 `prune()` 里：写入路径一次都不看时间，免得一次 `putMany` 变成一次全量扫描。
+// ---------------------------------------------------------------------------
+describe('TranslationCache · 保留天数（TTL）', () => {
+  const DAY = 86_400_000;
+  /** 固定时钟：TTL 判定必须可复现，别让 `Date.now()` 在断言之间走动。 */
+  const NOW = 1_700_000_000_000;
+
+  /** 直接往存储里灌 N 条"最后使用时间 = now - ageDays 天"的条目（绕过 putMany 的单调戳）。 */
+  async function seed(storage: MemoryStorage, count: number, ageDays: number): Promise<void> {
+    const batch: Record<string, unknown> = {};
+    for (let index = 0; index < count; index += 1) {
+      batch[`jt:h${index}`] = { v: `译文${index}`, t: NOW - ageDays * DAY };
+    }
+    await storage.set(batch);
+  }
+
+  it('100 条全是 31 天前的 ⇒ prune() 之后一条不剩，计数同步归零', async () => {
+    const storage = new MemoryStorage();
+    const cache = new TranslationCache(storage, 5000, () => NOW, 30);
+    await seed(storage, 100, 31);
+    expect(await cache.count()).toBe(100);
+
+    await cache.prune();
+
+    expect(await cache.count()).toBe(0);
+    // `jt:meta.n` 必须跟着走：它若还挂着 100，之后每次 putMany 都会白扫一趟。
+    expect((await storage.get(['jt:meta']))['jt:meta']).toEqual({ n: 0 });
+    expect((await storage.keys()).filter((key) => key.startsWith('jt:') && key !== 'jt:meta')).toEqual([]);
+  });
+
+  it('29 天前的 100 条全部保留（未过 30 天这条线）', async () => {
+    const storage = new MemoryStorage();
+    const cache = new TranslationCache(storage, 5000, () => NOW, 30);
+    await seed(storage, 100, 29);
+
+    await cache.prune();
+
+    expect(await cache.count()).toBe(100);
+    expect((await cache.getMany(['h0', 'h99'])).size).toBe(2);
+  });
+
+  it('29 天与 31 天混在一起：只删过期的那些，边界上一半留一半走', async () => {
+    const storage = new MemoryStorage();
+    const cache = new TranslationCache(storage, 5000, () => NOW, 30);
+    await storage.set({
+      'jt:fresh': { v: '新', t: NOW - 29 * DAY },
+      'jt:stale': { v: '旧', t: NOW - 31 * DAY },
+    });
+
+    await cache.prune();
+
+    expect(storage.has('jt:fresh')).toBe(true);
+    expect(storage.has('jt:stale')).toBe(false);
+    expect(await cache.count()).toBe(1);
+  });
+
+  it('ttlDays = 0（永久）⇒ 一条都不按时间删，31 天前的也留着', async () => {
+    const storage = new MemoryStorage();
+    const cache = new TranslationCache(storage, 5000, () => NOW, 0);
+    await seed(storage, 100, 31);
+
+    await cache.prune();
+
+    expect(await cache.count()).toBe(100);
+  });
+
+  it('时间戳坏掉的条目**不**按时间淘汰（`t` 丢了不等于"过期"）', async () => {
+    const storage = new MemoryStorage();
+    const cache = new TranslationCache(storage, 5000, () => NOW, 30);
+    // `readEntry` 把缺失的 `t` 记成 `-Infinity`（只用于按最久未用排序）；若拿它减 now 会得到
+    // Infinity、当场判过期——那等于"读到一条 t 丢了的好译文就删掉"。译文有效就留着。
+    await storage.set({ 'jt:no-stamp': { v: '没有时间戳' } });
+
+    await cache.prune();
+
+    expect(storage.has('jt:no-stamp')).toBe(true);
+    expect(await cache.count()).toBe(1);
+  });
+
+  it('setTtlDays 只改判定，不就地删；下一次 prune() 才生效', async () => {
+    const storage = new MemoryStorage();
+    const cache = new TranslationCache(storage, 5000, () => NOW, 0);
+    await seed(storage, 3, 31);
+
+    cache.setTtlDays(7);
+    expect(await cache.count()).toBe(3); // 设置本身不动数据
+
+    await cache.prune();
+    expect(await cache.count()).toBe(0);
+  });
+
+  it('非法保留天数被当成 0（永久）：负数 / NaN 不会造成"全删"', async () => {
+    const storage = new MemoryStorage();
+    const cache = new TranslationCache(storage, 5000, () => NOW, 30);
+    await seed(storage, 5, 31);
+
+    cache.setTtlDays(Number.NaN);
+    cache.setTtlDays(-1);
+    await cache.prune();
+
+    expect(await cache.count()).toBe(5);
+  });
+});

@@ -1,0 +1,27 @@
+<!doctype html>
+<!-- 行内 token 夹具（T1）：句子里的 <code> / <kbd> / <samp>。
+     建它的原因：开工档原来的 8 页里**没有一页**含"句子里的"行内代码——
+     `article.html` 只有一个 <pre><code>（整块跳过，是设计），`noise-gate.html` 的 <code> 只写在
+     注释里。于是"占位符还原率"在旧页集上样本恒为 0：指标恒真，但一个 token 都没量到。
+
+     5 段散文各带 1~2 个行内 token，另有一段 <pre><code> 当**反例**：整块代码必须继续整块跳过，
+     它一旦变成 {{n}}，技术文档里的代码块就会被整段送翻。
+     文本刻意仿技术文档（标识符在句子中间），那正是 v0.1.0 把标识符甩到句末的场景。 -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Inline code fixture</title>
+  </head>
+  <body>
+    <main>
+      <h1>Inline code tokens</h1>
+      <p id="t-code">Call <code>useEffect</code> once per render.</p>
+      <p id="t-kbd">Press <kbd>Ctrl</kbd>+<kbd>C</kbd> to copy the selected text.</p>
+      <p id="t-code2">Use <code>useLayoutEffect</code> for layout measurements.</p>
+      <p id="t-samp">The <samp>Connection reset by peer</samp> message means the socket closed early.</p>
+      <p id="t-code3">Run <code>npm run build</code> before you publish the package.</p>
+      <p id="t-plain">A plain paragraph without any inline code stays exactly as it is.</p>
+      <pre id="t-pre"><code>const answer = compute(42); // 整块代码：必须整块跳过，不得产出占位符</code></pre>
+    </main>
+  </body>
+</html>

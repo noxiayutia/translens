@@ -9,7 +9,7 @@
  * 计划里把这条写成"天然满足、不需要额外规则"，所以它没有对应的用例；下面单独补了一条
  * 「打字过程中存储一个字节都不变」，把这条纪律变成有读数的断言（原来只有人肉约定）。
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CURRENT_VERSION, mergeSettings } from '../../src/shared/settings';
 import {
   bubble,
@@ -279,5 +279,58 @@ describe('设置页：缓存与请求', () => {
     await settle();
     expect(status().textContent).toContain('保存并发请求数失败');
     expect(inputOf('concurrency').value).toBe('3');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T5：保留天数（下拉）与「本地占用」（字节数）
+//
+// 这两项都是"读数可见"的一半：设置页不显示，用户就不知道缓存会留多久、占了多少。
+// 保留天数那一半还有行为——改短之后必须**当场**按新保留期清一次，否则界面上的条数要等到
+// service worker 下次启动才更新，用户会以为设置没生效。
+// ---------------------------------------------------------------------------
+describe('设置页：保留天数与本地占用', () => {
+  const DAY = 86_400_000;
+
+  it('保留天数：回填存储值；改成更短的档位立刻按新保留期清一次并刷条数', async () => {
+    await seedSettings({ cacheTtlDays: 30 });
+    await chromeStub.storage.local.set({
+      'jt:stale': { v: '31 天前', t: Date.now() - 31 * DAY },
+      'jt:fresh': { v: '刚用过', t: Date.now() - 60_000 },
+    });
+    await loadOptions();
+
+    // 先在界面上看到两条（挂载只数不清：打开设置页不该删用户数据）。
+    await waitFor(() => pick<HTMLElement>('stat-cached').textContent === '2');
+    const select = pick<HTMLSelectElement>('cache-ttl-days');
+    expect(select.value).toBe('30');
+
+    select.value = '7';
+    select.dispatchEvent(bubble('change'));
+
+    await waitFor(async () => (await storedSettings()).cacheTtlDays === 7);
+    // 31 天前那条超过 7 天 ⇒ 被清掉；刚用过的那条留着。
+    await waitFor(() => pick<HTMLElement>('stat-cached').textContent === '1');
+    expect(status().textContent).toContain('超过 7 天');
+    expect(await chromeStub.storage.local.keys()).not.toContain('jt:stale');
+  });
+
+  it('本地占用：走 getBytesInUse(null)，5 秒内重复挂载不再扫一遍存储', async () => {
+    await seedSettings();
+    await chromeStub.storage.local.set({ 'jt:a': { v: '一', t: 1 } });
+    // spy 必须装在挂载之前：`usedBytes()` 是在 mount 里调的。
+    const spy = vi.spyOn(chromeStub.storage.local, 'getBytesInUse');
+
+    await loadOptions();
+    await waitFor(() => pick<HTMLElement>('stat-bytes').textContent !== '—');
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(pick<HTMLElement>('stat-bytes').textContent).toMatch(/\d+ (B|KB|MB)/);
+
+    // 再挂一次（用户切走再切回来）：5 秒缓存内不该再扫存储——`getBytesInUse` 是全量统计。
+    const { cacheSection } = await import('../../src/options/sections/cache');
+    const { currentSettings } = await import('../../src/options/store');
+    await cacheSection.mount({ settings: currentSettings } as never);
+    await settle();
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 });

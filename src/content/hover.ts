@@ -1,8 +1,14 @@
 // src/content/hover.ts
 import { isTranslatableText, normalizeText } from '../core/lang';
 import { createStyleLookup, findLeafTextAncestor, inlineText } from './extractor';
-import { hideTooltip, showTooltip, type TooltipContent, type TooltipRect } from './tooltip';
-import { PENDING_TEXT, type InlineTranslation, type InlineTranslator } from './inline-types';
+import {
+  createTooltipOwner,
+  subscribeTooltipLifecycle,
+  type TooltipContent,
+  type TooltipRect,
+} from './tooltip';
+import { PENDING_TEXT, type InlineTranslator } from './inline-types';
+import { copyButton, inlineErrorContent, inlineThrowMessage } from './inline-request';
 
 /**
  * Shift + 悬停翻译当前段。
@@ -33,7 +39,7 @@ export interface HoverController {
   disable(): void;
   /**
    * 撤掉高亮、取消在飞的延时请求并让**已发出**的请求结果作废（页面还原时调用）。
-   * 不摘监听器，也不清缓存——还原不该让用户下一次悬停变慢。
+   * 不摘监听器；本会话缓存也一并清空，避免还原后页面内容已变却仍展示旧译文。
    */
   reset(): void;
 }
@@ -150,6 +156,37 @@ export function createHoverTranslator(deps: HoverDeps): HoverController {
   let timer: ReturnType<typeof setTimeout> | null = null;
   /** reset()/disable() 自增：在飞请求回来后按世代作废。 */
   let generation = 0;
+  let activeRequest: AbortController | null = null;
+  let unsubscribeTooltip: (() => void) | null = null;
+
+  function abortActiveRequest(): void {
+    const controller = activeRequest;
+    activeRequest = null;
+    if (controller !== null && !controller.signal.aborted) controller.abort();
+  }
+
+  /**
+   * 与划词（含 chip）共用同一个浮层所有者：被替换/关闭时立刻 abort 在飞请求、
+   * 取消未到点的悬停延时并清掉旧悬停态。
+   */
+  const owner = createTooltipOwner(() => {
+    generation++;
+    abortActiveRequest();
+    cancelPending();
+    current = null;
+    highlight.clear();
+  });
+
+  /**
+   * 浮层被别的所有者（划词的 chip / 另一个入口 / 直接 show）显示或关闭时，若当前不是自己持有，
+   * 立刻作废悬停的待触发延时与旧状态——否则延时到点会把别人的气泡抢回来。
+   */
+  function onTooltipLifecycle(): void {
+    if (owner.isActive()) return;
+    cancelPending();
+    current = null;
+    highlight.clear();
+  }
 
   function cancelPending(): void {
     if (timer !== null) {
@@ -164,7 +201,11 @@ export function createHoverTranslator(deps: HoverDeps): HoverController {
   }
 
   function showFor(element: HTMLElement, content: TooltipContent): void {
-    showTooltip(rectOf(element), content);
+    owner.show(rectOf(element), content);
+  }
+
+  function showDone(element: HTMLElement, text: string): void {
+    showFor(element, { text, buttons: [copyButton(text)] });
   }
 
   function remember(text: string, translation: string): void {
@@ -177,44 +218,68 @@ export function createHoverTranslator(deps: HoverDeps): HoverController {
   }
 
   function request(element: HTMLElement, text: string): void {
+    abortActiveRequest();
     lastRequested = element;
     const mine = generation;
+    const controller = new AbortController();
+    activeRequest = controller;
     // 在飞的这一段用 pending 态：降饱和的次级色 + 脉冲，跟最终译文的观感分得开。
     showFor(element, { text: PENDING_TEXT, state: 'pending' });
-    const present = (result: InlineTranslation): void => {
-      // 还原/关闭之后的在飞结果：安静丢弃，不许再把气泡弹回来。
-      if (mine !== generation) return;
-      // 期间已进入别的段落：结论属于上一段，别覆盖新段的气泡（同段重进走缓存，不受影响）。
-      if (lastRequested === element) {
-        showFor(element, result.ok ? { text: result.text } : { text: result.message, state: 'error' });
-      }
+    let partial = '';
+    let finished = false;
+    const currentRequest = (): boolean =>
+      !finished &&
+      mine === generation &&
+      activeRequest === controller &&
+      !controller.signal.aborted &&
+      lastRequested === element &&
+      owner.isActive();
+    const settle = (): void => {
+      finished = true;
+      if (activeRequest === controller) activeRequest = null;
     };
-    void deps.translate(text).then(
+    const onDelta = (delta: string): void => {
+      if (!currentRequest() || typeof delta !== 'string' || delta === '') return;
+      partial += delta;
+      owner.append(delta);
+    };
+    void deps.translate(text, { signal: controller.signal, onDelta }).then(
       (result) => {
-        if (result.ok) remember(text, result.text);
-        present(result);
+        // 还原/关闭/换段之后的在飞结果：安静丢弃，不许再把气泡弹回来。
+        if (!currentRequest()) return;
+        settle();
+        if (result.ok) {
+          remember(text, result.text);
+          showDone(element, result.text);
+          return;
+        }
+        // 流式已经到达了一部分时，保留已有译文并在下方展示轻量错误提示（不挂复制按钮）。
+        showFor(element, inlineErrorContent(partial, result.message));
       },
       (raw: unknown) => {
         // deps.translate 的契约是自己收敛失败；真抛出来（接线 bug）也不能变未处理拒绝。
-        present({
-          ok: false,
-          message: `翻译失败：${raw instanceof Error ? raw.message : String(raw)}`,
-        });
+        if (!currentRequest()) return;
+        settle();
+        showFor(element, inlineErrorContent(partial, inlineThrowMessage(raw)));
       },
     );
   }
 
   function onElementEntered(element: HTMLElement): void {
     if (element === current) return;
+    if (activeRequest) owner.hide();
     current = element;
     cancelPending();
+    // 切到新段落：上一段的在飞请求立刻 abort，迟到增量/结果一律作废。
+    abortActiveRequest();
+    lastRequested = null;
     highlight.show(rectOf(element));
     const text = paragraphText(element);
     if (text === '' || !isTranslatableText(text)) return;
     const cached = cache.get(text);
     if (cached !== undefined) {
       lastRequested = element;
-      showFor(element, { text: cached });
+      showDone(element, cached);
       return;
     }
     timer = setTimeout(() => {
@@ -259,6 +324,7 @@ export function createHoverTranslator(deps: HoverDeps): HoverController {
     if (element === null) {
       // 指针离开段落：撤高亮、取消还没到点的请求（"离开就取消"）。
       // 已展示的气泡**保留**——设计文档 §4.2「移出保留译文」。
+      if (activeRequest) owner.hide();
       if (current !== null) {
         current = null;
         cancelPending();
@@ -267,6 +333,25 @@ export function createHoverTranslator(deps: HoverDeps): HoverController {
       return;
     }
     onElementEntered(element);
+  }
+
+  /**
+   * 指针离开当前段落：取消还没到点的延时并撤描边（保留已完成的译文，中止在飞请求）。
+   * 只认当前段落的离开，且在同一段内部子元素间移动不算离开——旧元素的迟到 mouseout 不能
+   * 清掉新段落的待触发延时。
+   */
+  function onMouseout(event: MouseEvent): void {
+    if (current === null) return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const from = findLeafTextAncestor(target);
+    if (from !== current) return;
+    const related = event.relatedTarget;
+    if (related instanceof Element && findLeafTextAncestor(related) === current) return;
+    if (activeRequest) owner.hide();
+    current = null;
+    cancelPending();
+    highlight.clear();
   }
 
   function onKeyDown(event: KeyboardEvent): void {
@@ -289,8 +374,8 @@ export function createHoverTranslator(deps: HoverDeps): HoverController {
        * 所以抑制判据不再读状态变量之后，这一支仍然必须留着。
        *
        * **已展示的译文气泡保留**（设计文档 §4.2「移出保留译文」）：Alt 只影响"新的进入"，
-       * 在飞的那次请求也不作废，结论照常落进那个气泡里。`generation` 因此不动。
        */
+      if (activeRequest) owner.hide();
       highlight.clear();
       cancelPending();
       current = null;
@@ -302,6 +387,8 @@ export function createHoverTranslator(deps: HoverDeps): HoverController {
     // 松开 Alt 没有任何需要复位的状态——"keyup 被输入法吞掉也不会坏"正是这么来的。
     if (event.key !== 'Shift') return;
     shiftDown = false;
+    if (activeRequest) owner.hide();
+    current = null;
     // 松开 Shift 撤掉描边与未触发的请求；已经出来的译文气泡保留。
     highlight.clear();
     cancelPending();
@@ -312,44 +399,55 @@ export function createHoverTranslator(deps: HoverDeps): HoverController {
     // 只有 Shift 需要这条兜底：Alt 的抑制判据读事件本身（见 onMouseover），连
     // "Alt+Shift 切换输入法吞掉 keyup 且窗口不失焦"那条路径都不必靠它救。
     shiftDown = false;
+    if (activeRequest) owner.hide();
+    current = null;
     highlight.clear();
     cancelPending();
   }
 
   function onScroll(): void {
+    cancelPending();
+    current = null;
     // 滚动时段落的视位置在变而 mouseover 不来：撤描边（气泡由 tooltip 自己关）。
     highlight.clear();
   }
 
   function resetState(): void {
     generation += 1;
+    abortActiveRequest();
     cancelPending();
     highlight.clear();
     current = null;
     lastRequested = null;
+    cache.clear();
   }
 
   return {
     enable() {
       if (enabled) return;
       enabled = true;
+      unsubscribeTooltip = subscribeTooltipLifecycle(onTooltipLifecycle);
       // 捕获阶段监听：页面上停传播的脚本不该让悬停翻译失灵（Shift 状态同理要收全量事件）。
       window.addEventListener('keydown', onKeyDown, true);
       window.addEventListener('keyup', onKeyUp, true);
       window.addEventListener('blur', onBlur, true);
       document.addEventListener('mouseover', onMouseover, true);
+      document.addEventListener('mouseout', onMouseout, true);
       window.addEventListener('scroll', onScroll, true);
     },
     disable() {
       if (!enabled) return;
       enabled = false;
+      unsubscribeTooltip?.();
+      unsubscribeTooltip = null;
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('blur', onBlur, true);
       document.removeEventListener('mouseover', onMouseover, true);
+      document.removeEventListener('mouseout', onMouseout, true);
       window.removeEventListener('scroll', onScroll, true);
       resetState();
-      hideTooltip();
+      owner.hide();
     },
     reset() {
       resetState();

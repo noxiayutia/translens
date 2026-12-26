@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSelectionTranslator, type SelectionController } from '../../src/content/selection';
 import { hideTooltip, showTooltip } from '../../src/content/tooltip';
 import { dispatchSynthetic, dispatchTrusted } from '../helpers/trusted-events';
-import type { InlineTranslation } from '../../src/content/inline-types';
+import type { InlineOptions, InlineTranslation } from '../../src/content/inline-types';
 
 /**
  * 划词翻译气泡（selection.ts）。
@@ -21,7 +21,7 @@ import type { InlineTranslation } from '../../src/content/inline-types';
  * 消息接线在 index 层，由 `inline-features.test.ts` 负责。
  */
 
-type TranslateFn = (text: string) => Promise<InlineTranslation>;
+type TranslateFn = (text: string, options?: InlineOptions) => Promise<InlineTranslation>;
 
 const RECT = { top: 120, left: 340, width: 100, height: 16 };
 
@@ -960,5 +960,131 @@ describe('开关与生命周期', () => {
     expect(bubble()).not.toBeNull();
     expect(document.body.innerHTML).toBe(before);
     expect(bubble()?.parentElement).toBe(document.documentElement);
+  });
+});
+
+describe('流式增量、部分失败、复制完整译文与立刻中止', () => {
+  function streamingTranslate() {
+    let options: InlineOptions | undefined;
+    let resolveRequest!: (value: InlineTranslation) => void;
+    const calls: string[] = [];
+    const translate: TranslateFn = (text, received) => {
+      calls.push(text);
+      options = received;
+      return new Promise<InlineTranslation>((resolve) => {
+        resolveRequest = resolve;
+      });
+    };
+    return {
+      translate,
+      calls,
+      options: () => options,
+      resolve: (value: InlineTranslation) => resolveRequest(value),
+    };
+  }
+
+  it('增量按安全文本追加（不解析 HTML），done 后才出现复制完整译文的按钮', async () => {
+    const writeText = vi.fn(async () => undefined);
+    mockClipboard(writeText);
+    const stream = streamingTranslate();
+    givenSelection(stream.translate, 0);
+    mockSelection({ text: 'Hello world' });
+    mouseup();
+    await settle();
+    hoverChip();
+    await settle();
+
+    stream.options()?.onDelta('<img src=x onerror=alert(1)>');
+    stream.options()?.onDelta('完整译文');
+    expect(variant()).toBe('bubble');
+    expect(bubbleState()).toBe('pending');
+    expect(bubbleText()).toBe('<img src=x onerror=alert(1)>完整译文');
+    expect(buttonLabels()).toEqual([]);
+    expect(bubble()?.shadowRoot?.querySelectorAll('img, script')).toHaveLength(0);
+
+    stream.resolve({ ok: true, text: '<img src=x onerror=alert(1)>完整译文' });
+    await settle();
+    expect(bubbleState()).toBe('done');
+    expect(buttonLabels()).toEqual(['复制']);
+
+    const button = clickButton('复制');
+    await settle();
+    expect(writeText).toHaveBeenCalledWith('<img src=x onerror=alert(1)>完整译文');
+    expect(button?.textContent).toBe('已复制');
+  });
+
+  it('部分输出后失败：保留已到达的部分译文并在下方展示轻量错误提示，不挂复制按钮', async () => {
+    const stream = streamingTranslate();
+    givenSelection(stream.translate, 0);
+    mockSelection({ text: 'Hello world' });
+    await selectAndTranslate('Hello world');
+
+    stream.options()?.onDelta('半句译文');
+    stream.resolve({ ok: false, message: '流式中断' });
+    await settle();
+    expect(bubbleState()).toBe('error');
+    expect(bubbleText()).toBe('半句译文');
+    expect(bubble()?.shadowRoot?.querySelector('.jy-notice')?.textContent).toBe('流式中断');
+    expect(buttonLabels()).toEqual([]);
+  });
+
+  it('关闭气泡（点外部）立刻 abort 在飞请求；迟到增量与结果不再复活气泡', async () => {
+    const stream = streamingTranslate();
+    givenSelection(stream.translate, 0);
+    mockSelection({ text: 'Hello world' });
+    await selectAndTranslate('Hello world');
+    const options = stream.options();
+    expect(options?.signal.aborted).toBe(false);
+
+    document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    expect(options?.signal.aborted).toBe(true);
+    options?.onDelta('迟到增量');
+    stream.resolve({ ok: true, text: '迟到译文' });
+    await settle();
+    expect(bubble()).toBeNull();
+  });
+
+  it('更新的划词立刻 abort 上一请求；上一代的迟到增量与结果都不覆盖新气泡', async () => {
+    const options: InlineOptions[] = [];
+    const pending: ((value: InlineTranslation) => void)[] = [];
+    const translate: TranslateFn = (_text, received) => {
+      if (received !== undefined) options.push(received);
+      return new Promise<InlineTranslation>((resolve) => pending.push(resolve));
+    };
+    givenSelection(translate, 0);
+
+    await selectAndTranslate('First text');
+    const first = options[0];
+    expect(first?.signal.aborted).toBe(false);
+
+    await selectAndTranslate('Second text');
+    expect(first?.signal.aborted).toBe(true);
+    expect(bubbleText()).toBe('翻译中…');
+
+    first?.onDelta('上一代迟到增量');
+    pending[0]?.({ ok: true, text: '第一次的迟到结果' });
+    await settle();
+    expect(bubbleText()).toBe('翻译中…');
+
+    pending[1]?.({ ok: true, text: '第二次的结果' });
+    await settle();
+    expect(bubbleText()).toBe('第二次的结果');
+  });
+
+  it('浮层被其它所有者（如悬停）替换时立刻释放租约并 abort 在飞请求', async () => {
+    const stream = streamingTranslate();
+    givenSelection(stream.translate, 0);
+    mockSelection({ text: 'Hello world' });
+    await selectAndTranslate('Hello world');
+    const options = stream.options();
+    expect(options?.signal.aborted).toBe(false);
+
+    // 模拟悬停拿到同一个浮层：直接 show 一个新所有者。
+    showTooltip({ top: 10, left: 10, width: 5, height: 5 }, { text: '悬停的新气泡' });
+    expect(options?.signal.aborted).toBe(true);
+    options?.onDelta('迟到增量');
+    stream.resolve({ ok: true, text: '迟到译文' });
+    await settle();
+    expect(bubbleText()).toBe('悬停的新气泡');
   });
 });

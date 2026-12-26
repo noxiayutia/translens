@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { translateBatch, type BatchDeps, type CacheLike } from '../../src/background/scheduler';
 import { EngineError, type TranslateRequest, type Translator } from '../../src/engines/types';
 import { TranslationCache } from '../../src/core/cache';
@@ -58,6 +58,54 @@ describe('translateBatch', () => {
     const key = await translateBatch([{ id: 'a', text: 'Hello' }], deps(engine, { cache }));
     expect(key[0].text).toBe('你好');
     expect(await cache.count()).toBe(1);
+  });
+
+  /**
+   * T1 验收 5（硬门禁，风险第 2 条）：段文本里的行内代码是占位符，
+   * `Call {{1}} once` 在 `useEffect` 与 `useLayoutEffect` 两种页面上**逐字相同**。
+   * 指纹不进缓存键 ⇒ 两条不同的译文共用一个 key ⇒ 用户看到后一个标识符被翻成前一个，
+   * 而且**事后无法自愈**（缓存里那条就是错的）。
+   */
+  it('（验收 5）同样的文本 + 不同的 token 指纹 → 不命中同一条缓存', async () => {
+    const cache = new TranslationCache(new MemoryStorage());
+    const { engine, calls } = fakeEngine([['调用 useEffect'], ['调用 useLayoutEffect']]);
+    const shared = deps(engine, { cache });
+
+    const first = await translateBatch([{ id: 'a', text: 'Call {{1}} once', tokenSignature: 'useEffect' }], shared);
+    const second = await translateBatch(
+      [{ id: 'b', text: 'Call {{1}} once', tokenSignature: 'useLayoutEffect' }],
+      shared,
+    );
+
+    expect(calls).toHaveLength(2);
+    expect(first[0].text).toBe('调用 useEffect');
+    expect(second[0].text).toBe('调用 useLayoutEffect');
+    expect(await cache.count()).toBe(2);
+  });
+
+  it('同样的文本 + 同样的 token 指纹 → 命中同一条缓存', async () => {
+    const cache = new TranslationCache(new MemoryStorage());
+    const { engine, calls } = fakeEngine([['调用 useEffect']]);
+    const shared = deps(engine, { cache });
+
+    await translateBatch([{ id: 'a', text: 'Call {{1}} once', tokenSignature: 'useEffect' }], shared);
+    const second = await translateBatch([{ id: 'b', text: 'Call {{1}} once', tokenSignature: 'useEffect' }], shared);
+
+    expect(calls).toHaveLength(1);
+    expect(second[0].text).toBe('调用 useEffect');
+    expect(await cache.count()).toBe(1);
+  });
+
+  /** 没有 token 的段（指纹为空串）与带指纹的段不互相命中。 */
+  it('指纹为空与指纹非空不互相命中', async () => {
+    const cache = new TranslationCache(new MemoryStorage());
+    const { engine, calls } = fakeEngine([['甲'], ['乙']]);
+    const shared = deps(engine, { cache });
+
+    await translateBatch([{ id: 'a', text: 'Call once' }], shared);
+    await translateBatch([{ id: 'b', text: 'Call once', tokenSignature: 'useEffect' }], shared);
+
+    expect(calls).toHaveLength(2);
   });
 
   it('返回结果与输入顺序一致', async () => {
@@ -403,6 +451,47 @@ describe('translateBatch', () => {
     expect(out[0]).toMatchObject({ id: 'a', text: null, code: 'BAD_RESPONSE' });
   });
 
+  /**
+   * T1 验收 4（F1 · 整段零改动）的**后台那一半**：回退段不写缓存。
+   *
+   * 内容脚本那一侧根本没有缓存可写（`renderer` 不碰 `cache`），后台这一侧唯一的写点是
+   * `settle()`，而它只在"翻译是字符串"时写。这里钉死"失败条目不进缓存"：
+   * 一旦把失败写成空译文，下一次就是缓存命中一个空串——那才是真正的永久不译
+   * （F1 要的是"这一段保持原文"，不是"这一段永远空白"）。
+   */
+  it('（F1 验收 4）失败的条目不写缓存——没有"失败也写空译文"的路径', async () => {
+    const written: string[] = [];
+    const cache: CacheLike = {
+      getMany: async () => new Map(),
+      putMany: async (items) => {
+        for (const [key, value] of items) written.push(`${key}=${value}`);
+      },
+    };
+    const { engine } = fakeEngine([new EngineError('BAD_RESPONSE', '条目数不符')]);
+
+    const out = await translateBatch([{ id: 'a', text: 'Hello' }], deps(engine, { cache }));
+
+    expect(out[0]).toMatchObject({ id: 'a', text: null, code: 'BAD_RESPONSE' });
+    expect(written).toEqual([]);
+  });
+
+  it('（F1 验收 4）纯空白条目既不进引擎也不进缓存（空串与"翻成了空"不可区分）', async () => {
+    const written: string[] = [];
+    const cache: CacheLike = {
+      getMany: async () => new Map(),
+      putMany: async (items) => {
+        for (const [key, value] of items) written.push(`${key}=${value}`);
+      },
+    };
+    const { engine, calls } = fakeEngine([['你好']]);
+
+    const out = await translateBatch([{ id: 'a', text: '   \n ' }], deps(engine, { cache }));
+
+    expect(calls).toEqual([]);
+    expect(out).toEqual([{ id: 'a', text: '   \n ' }]);
+    expect(written).toEqual([]);
+  });
+
   it('缓存写入失败不影响译文，也不向调用方抛错', async () => {
     // CacheLike 是鸭子类型接口，putMany 抛错不在类型系统里排除；
     // 写失败只该意味着"这次没缓存上"，不能把翻译成功的一批上报成失败。
@@ -480,32 +569,41 @@ describe('translateBatch', () => {
     await expect(cache.count()).resolves.toBe(1);
   });
 
-  it('外部 signal 已取消时，引擎收到的是已取消的 signal 且不重试', async () => {
-    // 调度器自己不设超时，但取消必须能从 deps.signal 注入：否则后续单元做超时/取消
-    // 时只能改 translate 的签名，波及所有调用点。
-    const external = new AbortController();
-    external.abort();
-    const seen: boolean[] = [];
-    let calls = 0;
-    const engine: Translator = {
-      id: 'fake',
-      name: 'Fake',
-      needsKey: false,
-      supportsGlossary: false,
-      needsModel: true,
-      async translate(request: TranslateRequest): Promise<string[]> {
-        calls += 1;
-        seen.push(request.signal.aborted);
-        throw new EngineError('ABORTED', '请求已取消');
-      },
-    };
+  it('pre-aborted requests never reach the engine', async () => {
+    const { engine, calls } = fakeEngine([['hello']]);
+    const out = await translateBatch([{ id: 'a', text: 'A' }], deps(engine, { signal: AbortSignal.abort() }));
+    expect(calls).toHaveLength(0);
+    expect(out[0]).toMatchObject({ code: 'ABORTED' });
+  });
 
-    const out = await translateBatch([{ id: 'a', text: 'A' }], deps(engine, { signal: external.signal }));
+  it('clears a live backoff timer on cancellation', async () => {
+    vi.useFakeTimers();
+    try {
+      const { engine, calls } = fakeEngine([new EngineError('NETWORK', 'offline')]);
+      const controller = new AbortController();
+      const pending = translateBatch([{ id: 'a', text: 'A' }], deps(engine, {
+        signal: controller.signal, sleep: undefined,
+      }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(1);
+      controller.abort();
+      expect((await pending)[0].code).toBe('ABORTED');
+      expect(vi.getTimerCount()).toBe(0);
+      expect(calls).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
-    expect(seen).toEqual([true]);
-    // ABORTED 不在退避预算里：取消后再重发两次毫无意义。
-    expect(calls).toBe(1);
-    expect(out[0]).toMatchObject({ id: 'a', text: null, code: 'ABORTED' });
+  it('interrupts a stalled rate-limit sleep without retry', async () => {
+    const { engine, calls } = fakeEngine([new EngineError('RATE_LIMIT', '429')]);
+    const controller = new AbortController();
+    const out = await translateBatch([{ id: 'a', text: 'A' }], deps(engine, {
+      signal: controller.signal,
+      sleep: () => new Promise<void>(() => controller.abort()),
+    }));
+    expect(calls).toHaveLength(1);
+    expect(out[0]).toMatchObject({ code: 'ABORTED' });
   });
 
   it('外部 signal 在调用途中取消时会转发给引擎', async () => {

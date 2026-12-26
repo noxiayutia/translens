@@ -1,18 +1,19 @@
 // src/options/sections/site-rules.ts
 //
-// §3.5 站点规则的**写入侧**（消费侧在单元 A 已经落地：`src/core/site-rules.ts` 的匹配、
-// 内容脚本的拦截、弹窗的一键解除）。
+// §3.5 站点规则的**写入侧**（消费侧在 `src/core/site-rules.ts` 的匹配与范围解析、
+// 内容脚本的拦截与范围消费、弹窗的状态行与一键解除）。
 //
 // 三个刻意的决定：
-// 1. **只写 `never`**。本扩展没有自动翻译，`action: 'translate'` 今天不产生任何可观察行为
-//    （规格 §5），所以这一行给的是**静态文字**而不是下拉——一个只有一项的下拉是假控件。
+// 1. **动作是四档下拉**（`never` / `translate` / `content-only` / `full-page`）。
+//    `never` 拦整页翻译、`translate` 供自动翻译判定；`content-only` / `full-page` 指定
+//    该站的翻译范围（仅翻正文 / 翻译整页）。四档都已有消费者。
 // 2. **域名在失焦时规范化 + 校验**（`../rule-pattern.ts`）：核心匹配器对不认识的写法
 //    静默不命中，这一侧的责任就是在写入前挡住或者救回来。
 // 3. **草稿行不写存储**（同术语表）：空白规则在核心那边是"什么都不匹配"，
 //    但让它进存储只会让列表里多一条看着像规则的空行。
 import { element, requireWithin, setStatus } from '../dom';
 import { normalizeRulePattern } from '../rule-pattern';
-import type { SiteRule } from '../../shared/settings';
+import { SITE_RULE_ACTIONS, type SiteRule } from '../../shared/settings';
 import type { Section, SectionContext } from '../section';
 // 这句话只有一个来源：`store.ts` 导出的 `NOT_LOADED`。
 import { NOT_LOADED } from '../store';
@@ -33,7 +34,15 @@ function rowsOf(): HTMLElement[] {
 // `requireWithin(root, selector)`）的调用约定**正好相反**，摆在一起迟早有人传错参数。
 // 它就在上面 import 进来的 `../dom` 里。
 
-/** 造一行。域名走 `.value`（不是 HTML 解析），动作是静态文字。 */
+/** 这一行要写的动作。`select` 缺失或值不认识时落到 `never`（最保守的那一档）。 */
+function actionOf(row: HTMLElement): SiteRule['action'] {
+  const value = row.querySelector<HTMLSelectElement>('.rule-action')?.value;
+  return typeof value === 'string' && SITE_RULE_ACTIONS.has(value as SiteRule['action'])
+    ? (value as SiteRule['action'])
+    : 'never';
+}
+
+/** 造一行。域名走 `.value`（不是 HTML 解析），动作是**下拉**（四档，全部已有消费者）。 */
 function buildRow(index: number, rule: SiteRule | null): HTMLElement {
   const row = element('div', 'item');
   row.dataset.ruleRow = '';
@@ -49,9 +58,31 @@ function buildRow(index: number, rule: SiteRule | null): HTMLElement {
   input.placeholder = 'example.com 或 *.example.com';
   input.value = rule?.pattern ?? '';
 
-  const action = element('span', 'rule-action', '永不翻译');
-  // 动作也要是**契约属性**：将来补「总是翻译」时，这个属性就是扩成下拉的落点。
-  action.dataset.ruleAction = 'never';
+  /**
+   * 动作下拉：四档，顺序固定。
+   *
+   * `never` / `translate` 管"要不要翻"（`translate` 供自动翻译判定），
+   * `content-only` / `full-page` 管"翻多大范围"——它们不触发自动翻译，只决定整页翻译的
+   * 采集范围；弹窗里的本页临时切换优先级更高。按存储里的 `action` 回填选中态，草稿行默认
+   * `never`。
+   */
+  const action = document.createElement('select');
+  action.className = 'rule-action';
+  action.setAttribute('aria-label', '动作');
+  for (const [value, label] of [
+    ['never', '永不翻译'],
+    ['translate', '总是翻译'],
+    ['content-only', '仅翻正文'],
+    ['full-page', '翻译整页'],
+  ] as const) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    action.append(option);
+  }
+  action.value = rule !== null && SITE_RULE_ACTIONS.has(rule.action) ? rule.action : 'never';
+  // 契约属性：测试与样式都按它认"这一行选的是哪一档"，与 `select.value` 同源。
+  action.dataset.ruleAction = action.value;
 
   const remove = element('button', 'link-danger', '删除');
   remove.type = 'button';
@@ -105,7 +136,7 @@ async function commitRow(ctx: SectionContext, row: HTMLElement): Promise<void> {
     return;
   }
   input.value = normalized.pattern;
-  const next: SiteRule = { pattern: normalized.pattern, action: 'never' };
+  const next: SiteRule = { pattern: normalized.pattern, action: actionOf(row) };
   const merged = index < rules.length ? rules.map((rule, at) => (at === index ? next : rule)) : [...rules, next];
   draftOpen = false;
   await writeRules(ctx, merged, '保存规则失败', `已保存（按 ${normalized.pattern} 匹配）`);

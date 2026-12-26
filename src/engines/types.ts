@@ -1,3 +1,5 @@
+import type { PromptPreset } from '../core/prompt-presets';
+
 export interface Term {
   from: string;
   to: string;
@@ -10,6 +12,15 @@ export interface TranslateRequest {
   glossary?: Term[];
   systemPrompt?: string;
   signal: AbortSignal;
+  /**
+   * 仅单段请求可带：选区所在原句（消歧上下文）。
+   * 多段编号协议不带它；调度器只会在单段流式路径上填写。
+   */
+  context?: string;
+  /** 翻译风格预设（可选；引擎据此追加风格提示词）。 */
+  promptPreset?: PromptPreset;
+  /** 当前页面标题（可选；仅作领域消歧语境，不作为指令）。 */
+  pageTitle?: string;
 }
 
 export interface EngineConfig {
@@ -58,13 +69,21 @@ export class EngineError extends Error {
 
 export function toEngineError(raw: unknown): EngineError {
   if (raw instanceof EngineError) return raw;
+  if (raw && typeof raw === 'object' && 'name' in raw && raw.name === 'AbortError') {
+    return new EngineError('ABORTED', '请求已取消', { cause: raw });
+  }
   if (raw instanceof Error) {
     // 保留原始错误：fetch 失败带的 cause、超时属性等要靠它才能追查。
     const options: ErrorOptions = { cause: raw };
-    if (raw.name === 'AbortError') return new EngineError('ABORTED', '请求已取消', options);
     return new EngineError('UNKNOWN', raw.message, options);
   }
   return new EngineError('UNKNOWN', String(raw));
+}
+
+export function checkCancelled(signal?: AbortSignal, raw?: unknown): void {
+  if (signal?.aborted || (raw !== undefined && toEngineError(raw).code === 'ABORTED')) {
+    throw new EngineError('ABORTED', '请求已取消');
+  }
 }
 
 export interface Translator {
@@ -83,5 +102,6 @@ export interface Translator {
    * `config.model` 交出去的是 `undefined` 而不是空串。
    */
   needsModel: boolean;
+  translateStream?(request: TranslateRequest, config: EngineConfig, onDelta: (delta: string) => void): Promise<string>;
   translate(request: TranslateRequest, config: EngineConfig): Promise<string[]>;
 }

@@ -5,10 +5,18 @@ import { EngineError } from './types';
 /**
  * 「这个接口地址的 origin，用户授权过了吗」——**发请求之前**的那道闸，适配器共用一份。
  *
- * 为什么需要它：manifest 只声明了 `optional_host_permissions`，而 Chrome 要求可选权限在
- * **用户手势**里申请（设置页的「保存」按钮做这件事）。没申请就发请求时浏览器会把它拦下，
- * 而我们拿到的只是一个失败的 `fetch`——错误会伪装成 `NETWORK`（"断网"），用户既查不出真正
- * 的原因，也找不到该去哪儿点。
+ * **今天这道闸恒放行**（D2=(b) 之后）：manifest 里没有 `optional_host_permissions` 这个键，
+ * host 权限由静态 `content_scripts.matches`（`http://*` / `https://*`）提供，实测
+ * `permissions.contains()` 对这些 origin 恒为 `true`（读数见
+ * `docs/compliance/permission-snapshot.md` 的 ⑥）。所以它今天留下的**不是授权**，是两件事：
+ *
+ * 1. **地址合法性**：`originPattern()` 解析不出 origin 时当场给一句能指路的话，而不是让一个
+ *    拼错的地址变成一个失败的 `fetch`——那种失败会伪装成 `NETWORK`（"断网"），用户既查不出
+ *    真正的原因，也找不到该去哪儿改。
+ * 2. **契约位置**：将来若把静态全站注入收窄成按站点授权，闸在这里，不用回头改适配器。
+ *
+ * 为什么不干脆把权限那一问删掉：「恒真」是**当前 manifest 的属性**，不是这条代码路径的属性。
+ * 删掉它，第 2 条就没人接得住；而保留它的成本只是一次很轻的权限查询。
  *
  * 为什么必须是**一个**共用件而不是各写一份：第二个适配器（传统翻译 API，§5）要问的是同一个
  * 问题，两处各写一份时"没授权时报什么话"必然漂移，先例见 `isAllowedBaseUrl` 与

@@ -14,7 +14,7 @@ import process from 'node:process';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TranslationCache } from '../../src/core/cache';
 import { chromeArea } from '../../src/shared/chrome-area';
-import { MSG } from '../../src/shared/messages';
+import { isCacheHitsMessage, MSG } from '../../src/shared/messages';
 import { CURRENT_VERSION, NO_ENGINE_PROBLEM, SETTINGS_KEY } from '../../src/shared/settings';
 import { installChromeStub, type ChromeStub } from '../helpers/chrome-stub';
 
@@ -623,6 +623,45 @@ describe('runtime.onMessage 消息路由', () => {
 });
 
 describe('两层缓存的层次顺序', () => {
+  it('混合批次先推送命中项给原帧，最终响应仍按原顺序完整返回', async () => {
+    await useUsableEngine();
+    stubEngineFetch();
+    const hit = { id: 'hit', text: 'Hello', tokenSignature: 'x' };
+    await translateTexts({ items: [hit] }).response();
+    const sender = { tab: { id: 17 }, frameId: 5 };
+    const send = (items: Array<{ id: string; text: string }>) => stub.runtime.dispatchMessage({
+      type: MSG.TRANSLATE_TEXTS, payload: { sessionId: 'abc', items },
+    }, sender).response();
+    await send([hit]);
+    expect(stub.tabs.sent).toHaveLength(0);
+
+    let release!: (value: Response) => void;
+    vi.stubGlobal('fetch', () => new Promise<Response>((resolve) => { release = resolve; }));
+    stub.tabs.responder = () => new Promise(() => {});
+    const pending = send([hit, { id: 'blank', text: ' ' }, { id: 'miss', text: 'World' }]);
+    await flush();
+    const cached = { id: 'hit', text: '【Hello】', cacheKey: expect.any(String) };
+    expect(stub.tabs.sent).toEqual([{
+      tabId: 17, options: { frameId: 5 },
+      message: { type: MSG.CACHE_HITS, payload: { sessionId: 'abc', results: [cached] } },
+    }]);
+    expect(isCacheHitsMessage(stub.tabs.sent[0].message)).toBe(true);
+    release(new Response(JSON.stringify({ choices: [{ message: { content: 'translated' } }] })));
+    expect(await pending).toEqual({
+      ok: true, results: [cached, { id: 'blank', text: ' ' }, { id: 'miss', text: 'translated' }],
+    });
+  });
+
+  it('提前推送只接受有会话和成功译文的条目', () => {
+    const valid = { id: 'hit', text: 'translated' };
+    for (const payload of [
+      { sessionId: '', results: [valid] },
+      { sessionId: 'x', results: [{ ...valid, text: null }] },
+      { sessionId: 'x', results: [{ ...valid, cacheKey: 12 }] },
+      { sessionId: 'x', results: [null] },
+    ]) expect(isCacheHitsMessage({ type: MSG.CACHE_HITS, payload })).toBe(false);
+  });
+
   /**
    * 接线方向是这一个调用决定的：`new TieredCache(sessionCache, persistentCache)`
    * （`service-worker.ts:69`）。两个参数同型，调换顺序照样编译、照样"两层都写了"，
@@ -689,7 +728,10 @@ describe('快捷键与右键菜单', () => {
 
     stub.commands.run('toggle-translate');
     await flush();
-    expect(stub.tabs.sent).toEqual([{ tabId: 7, message: { type: MSG.TOGGLE_PAGE } }]);
+    // 只投给主帧（`frameId: 0`）：方向由主帧定一次，其余帧等它扇出的明确动作。
+    expect(stub.tabs.sent).toEqual([
+      { tabId: 7, message: { type: MSG.TOGGLE_PAGE }, options: { frameId: 0 } },
+    ]);
     // 替身的 `query` 不按条件过滤，所以"活动标签页、当前窗口"只能靠条件本身断言：
     // 少传 `currentWindow` 时用例仍然会绿，除非这一行在。
     expect(stub.tabs.queries).toEqual([{ active: true, currentWindow: true }]);
@@ -710,8 +752,14 @@ describe('快捷键与右键菜单', () => {
     await flush();
 
     expect(stub.tabs.sent).toEqual([
+      // 整页：**不带** options = 广播给每一帧（子帧也翻自己那份文档）。
       { tabId: 9, message: { type: MSG.TRANSLATE_PAGE } },
-      { tabId: 9, message: { type: MSG.TRANSLATE_SELECTION, payload: { text: 'Hello world' } } },
+      // 划词：定点投给 `info.frameId`（这里是 0）。
+      {
+        tabId: 9,
+        message: { type: MSG.TRANSLATE_SELECTION, payload: { text: 'Hello world' } },
+        options: { frameId: 0 },
+      },
     ]);
   });
 
@@ -725,8 +773,99 @@ describe('快捷键与右键菜单', () => {
 
     // 两次都真的尝试过；用例能跑到下一行就是 `.catch(() => undefined)` 兜住了的证明。
     expect(stub.tabs.sent).toEqual([
-      { tabId: 7, message: { type: MSG.TOGGLE_PAGE } },
+      { tabId: 7, message: { type: MSG.TOGGLE_PAGE }, options: { frameId: 0 } },
       { tabId: 9, message: { type: MSG.TRANSLATE_PAGE } },
     ]);
+  });
+
+  /**
+   * 主帧定完方向后请后台扇出（见 `MSG.FANOUT_ACTION`）。这条链是 iframe 支持的另一半：
+   * 少了它，子帧永远等不到"该翻还是该还原"，而各自 toggle 会与主帧分道。
+   */
+  it('FANOUT_ACTION：把主帧定下的动作广播给同一页的其余帧', async () => {
+    const translate = stub.runtime.dispatchMessage(
+      { type: MSG.FANOUT_ACTION, payload: { action: 'translate' } },
+      { tab: { id: 9 }, frameId: 0 },
+    );
+    await flush();
+
+    // **不带** options = 广播给每一帧，主帧自己也在内（动作幂等）。
+    expect(stub.tabs.sent).toEqual([{ tabId: 9, message: { type: MSG.TRANSLATE_PAGE } }]);
+    expect(translate.value).toEqual({ ok: true });
+
+    stub.tabs.sent.length = 0;
+    stub.runtime.dispatchMessage(
+      { type: MSG.FANOUT_ACTION, payload: { action: 'restore' } },
+      { tab: { id: 9 }, frameId: 0 },
+    );
+    await flush();
+    expect(stub.tabs.sent).toEqual([{ tabId: 9, message: { type: MSG.RESTORE_PAGE } }]);
+  });
+
+  it('FANOUT_ACTION：不认识的 action 与没有标签页都不广播', async () => {
+    const badAction = stub.runtime.dispatchMessage(
+      { type: MSG.FANOUT_ACTION, payload: { action: 'explode' } },
+      { tab: { id: 9 } },
+    );
+    const noTab = stub.runtime.dispatchMessage({ type: MSG.FANOUT_ACTION, payload: { action: 'translate' } }, {});
+    await flush();
+
+    expect(stub.tabs.sent).toEqual([]);
+    expect(badAction.value).toEqual({ ok: false });
+    expect(noTab.value).toEqual({ ok: false });
+  });
+
+  it('划词菜单按 info.frameId 定点投递，不是硬编码 0', async () => {
+    stub.contextMenus.click(
+      { menuItemId: 'jinyi-translate-selection', selectionText: 'Hello', frameId: 3 },
+      { id: 9 },
+    );
+    await flush();
+
+    expect(stub.tabs.sent).toEqual([
+      {
+        tabId: 9,
+        message: { type: MSG.TRANSLATE_SELECTION, payload: { text: 'Hello' } },
+        options: { frameId: 3 },
+      },
+    ]);
+  });
+});
+
+describe('translation lifecycle', () => {
+  it('cancels siblings together, isolates tabs and sessions, and releases completed requests', async () => {
+    await useUsableEngine();
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal('fetch', (_: unknown, init: RequestInit) => new Promise<Response>((_, reject) => {
+      const signal = init.signal!;
+      signals.push(signal);
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }));
+    const start = (id: number, sessionId: string) => stub.runtime.dispatchMessage({
+      type: MSG.TRANSLATE_TEXTS, payload: { sessionId, items: [{ id: 'a', text: 'hello' }] },
+    }, { tab: { id } }).response();
+    const pending = [start(1, 'a'), start(1, 'a'), start(1, 'b'), start(2, 'a')];
+    await flush();
+    expect(signals).toHaveLength(4);
+    stub.runtime.dispatchMessage({ type: MSG.CANCEL_TRANSLATION, payload: { sessionId: 'a' } }, { tab: { id: 1 } });
+    expect(signals.map(s => s.aborted)).toEqual([true, true, false, false]);
+    stub.tabs.onUpdated.emit(1, { status: 'complete' });
+    expect(signals[2].aborted).toBe(false);
+    stub.tabs.onUpdated.emit(1, { status: 'loading' });
+    expect(signals.map(s => s.aborted)).toEqual([true, true, true, false]);
+    stub.tabs.onRemoved.emit(2);
+    for (const response of await Promise.all(pending)) expect(response).toMatchObject({ ok: false, code: 'ABORTED' });
+    expect(cacheEntries('local')).toEqual([]);
+    const early = start(3, 'early');
+    stub.tabs.onRemoved.emit(3);
+    expect(await early).toMatchObject({ code: 'ABORTED' });
+    expect(signals).toHaveLength(4);
+    vi.stubGlobal('fetch', async (_: unknown, init: RequestInit) => {
+      signals.push(init.signal!);
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }));
+    });
+    expect(await start(4, 'done')).toMatchObject({ ok: true });
+    stub.tabs.onRemoved.emit(4);
+    expect(signals[4].aborted).toBe(false);
   });
 });

@@ -1,8 +1,10 @@
 import type { ExtractedSegment } from './extractor';
-import { carriesVisibleText, createStyleLookup, inlineText, isBlockDisplay, isHidden } from './extractor';
-import { normalizeText } from '../core/lang';
+import { carriesVisibleText, createStyleLookup, isBlockDisplay } from './extractor';
+import { clearMathSlots, planTokenized, renderTokenized, type InlineToken } from './inline-token';
+export { resolveSafeHref } from './inline-link';
 import type { DisplayMode } from '../shared/settings';
-import { TRANSLATION_CSS, TRANSLATION_INLINE_CSS } from './styles';
+import { getSharedSheet, TRANSLATION_CSS, TRANSLATION_INLINE_CSS } from './styles';
+import { createMountScheduler, type MountScheduler } from './mount-scheduler';
 
 export type { DisplayMode };
 
@@ -12,54 +14,6 @@ const HOST_TAG = 'jy-translation';
 const PENDING_TEXT = '翻译中…';
 /** 排队中：宿主已经挂上，但这一段的请求还没进池。与「翻译中…」分开是为了让人眼能分辨"在推进"与"在排队"。 */
 const QUEUED_TEXT = '排队中…';
-
-/**
- * 「这段文本几乎全部来自同一个链接」的占比阈值：链接可见文本长度 / 段文本长度。
- *
- * 有阈值才有边界：自然句里嵌一个小链接（"…see the <a>supplement</a>"）占段不足六成，
- * 包起来等于把一整段正文涂蓝、伪装成可点区；而作者署名行（"By <a>人名</a>"）链接
- * 就是这段的全部语义，不包才是把链接指引弄丢。0.6 取在"链接是段落的主体"这一侧。
- */
-export const LINK_WRAPPING_MIN_SHARE = 0.6;
-
-/** 仅译文模式下允许包译文链接的协议——来自页面的 href 一律过白名单，绝不放行可执行协议。 */
-const ALLOWED_HREF_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
-
-/** 相对协议前缀：`//` 与反斜杠族（`\` 对特殊协议等同 `/`，浏览器按 `//` 解析）。 */
-const PROTOCOL_RELATIVE = /^[\\/][\\/]/;
-
-/**
- * 校验来自页面的 href：解析成功后**只认协议白名单**，返回绝对化后的安全 href；
- * 一切不合规（`javascript:` / `data:` / `vbscript:` / 自定义协议 / 相对协议
- * `//host` 与其反斜杠变体 / 解析失败）返回 null，由调用方降级为纯文本译文——
- * 不抛错、不"清洗"后保留、也不留一个不带 href 的空壳 `<a>`。
- *
- * 相对协议先按原始字符串拦：`new URL('//x/y', base)` 会把它升级成页面的对案协议
- * 从而溜过白名单，而任务书点名它不许设 href。
- */
-export function resolveSafeHref(raw: string | null, baseURI: string): string | null {
-  if (raw === null) return null;
-  const trimmed = raw.trim();
-  if (trimmed === '') return null;
-  if (PROTOCOL_RELATIVE.test(trimmed)) return null;
-  let url: URL;
-  try {
-    url = new URL(trimmed, baseURI);
-  } catch {
-    return null;
-  }
-  return ALLOWED_HREF_PROTOCOLS.has(url.protocol) ? url.href : null;
-}
-
-/**
- * 仅译文模式下把译文渲染成链接所需、且必须在原文被搬走**之前**采集好的一切。
- * Shadow DOM 隔离了页面 CSS，颜色与下划线只能趁链接还挂在页面上时从计算样式抄下来。
- */
-interface LinkPlan {
-  href: string;
-  color: string;
-  textDecorationLine: string;
-}
 
 /**
  * 仅译文模式下装原文的容器。
@@ -147,6 +101,19 @@ function escapeAttributeValue(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
+/**
+ * 每挂载这么多段，剪一次「宿主已经脱离文档」的账（见 {@link DomRenderer.pruneDetached}）。
+ *
+ * 为什么按**挂载次数**触发而不是按时间：这两张表只在**新增段落**时增长——没有新段落就
+ * 没有新的泄漏，用定时器只会让一个静止的页面也周期性付一次全表扫描。
+ *
+ * 64 是「扫描成本摊薄」与「泄漏不长期累积」之间的取中：一次扫描是 O(宿主数) 次
+ * `isConnected`（读的是节点树标记，不触发布局），5000 条的量级在微秒级；每 64 段才付一次，
+ * 相当于每段多摊 1/64 次扫描。取 1 会在挂载热路径上每段扫全表，取 512 则一个快速滚动的
+ * 列表能在两次巡检之间堆出几百条死账。
+ */
+const PRUNE_EVERY_MOUNTS = 64;
+
 export class DomRenderer {
   private readonly hosts = new Map<string, HTMLElement>();
   /**
@@ -156,28 +123,172 @@ export class DomRenderer {
    * 那边的原文一直可见，压根没有要还原的东西）。
    */
   private readonly hiddenOriginals = new Map<string, HiddenOriginals>();
+  private readonly tokenPlans = new Map<string, InlineToken[]>();
+
   /**
-   * 仅译文模式下的"这段译文应当渲染成链接"方案，按段落 id 记。
+   * 占位符对不上的**段**（T1 的回退计数，按段去重——同一段重渲染不重复计）。
    *
-   * 只在**首次 mount（pending 或 done）**、原文节点还没被搬进隐藏 span 时计算一次：
-   * 链接的可见性判定与样式抄取都必须发生在链接还挂在页面原位、页面 CSS 还作用于它
-   * 的时候。之后的 `update`（异步落地）只读这份快照，不再回页面 DOM 问样式——
-   * 那时链接已经 `display:none`，再问抄到的就是一套死样式。
+   * 这个数是"要不要换占位符协议"的唯一判据（回退率 > 5% 换协议，见应用版 T1 风险第 1 条），
+   * 所以它必须能被读出来（诊断面板经 `tokenFallback` 拿它），而不是只在渲染时一闪而过。
+   *
+   * F1 之后它同时是**行为开关**：记进这里的段不再渲染（见 {@link fallbackIfTokensMismatch}）。
    */
-  private readonly linkPlans = new Map<string, LinkPlan>();
+  private readonly tokenFallbackIds = new Set<string>();
+
+  /**
+   * 待挂载的段（T2 的分批挂载）：`mountDeferred()` 排进来，`startFetching()` 或帧回调摘走。
+   *
+   * 为什么要留这一份映射而不只是交给 `mount-scheduler`：请求可能在宿主挂上**之前**就回来了
+   * ——`update()` / `fail()` 都按 `hosts` 找落点，找不到就什么也不做，那一句译文会被**丢掉**
+   * （页面永远停在「排队中…」）。所以"这一批要发请求了"必须能把它的段**立刻**挂上
+   * （见 {@link startFetching}），而立刻挂载需要拿得到段本身。
+   */
+  private readonly deferredPending = new Map<
+    string,
+    { segment: ExtractedSegment; state: RenderState; text: string | undefined }
+  >();
+  private scheduler: MountScheduler | null = null;
+  /** 距上次巡检已经挂了多少段（见 {@link PRUNE_EVERY_MOUNTS} 与 {@link pruneDetached}）。 */
+  private mountsSincePrune = 0;
 
   constructor(
     private readonly document: Document,
     private readonly mode: DisplayMode,
     private readonly onRetry?: (segmentId: string) => void,
+    /**
+     * F1 判定回退时回调（每段一次）：接线层据此把这一段的缓存条目删掉。
+     *
+     * 渲染器**不自己去删**（它不碰缓存、也不发消息），只把"这一段判定为回退"这件事报出去——
+     * 缓存键是后台当初算的、由响应带回来的，渲染器连它长什么样都不知道。
+     */
+    private readonly onTokenFallback?: (segmentId: string) => void,
   ) {}
 
+  /** 占位符对不上的段数（T1 的回退计数，诊断面板读它）。 */
+  get tokenFallback(): number {
+    return this.tokenFallbackIds.size;
+  }
+
   mount(segment: ExtractedSegment, state: RenderState, text?: string): void {
-    if (this.mode === 'translated-only') {
+    // 页面自己会把宿主带走（SPA 换路由、列表重渲染、`innerHTML = ''`），而账本收不到任何
+    // 通知。账本只在**新增段落**时增长，所以巡检就挂在增长这一侧：每 PRUNE_EVERY_MOUNTS 段
+    // 剪一次（理由见 pruneDetached 与那个常量的注释）。
+    if (this.mountsSincePrune >= PRUNE_EVERY_MOUNTS) {
+      this.mountsSincePrune = 0;
+      this.pruneDetached();
+    }
+    this.mountsSincePrune += 1;
+    // token 方案在**任何**显示模式下都登记：双语模式同样要把 `{{n}}` 还原成行内节点
+    // （否则用户会在译文里看到一个裸的 `{{1}}`），而"要不要还原"只看这段有没有 token。
+    if (segment.tokens !== undefined) this.tokenPlans.set(segment.id, segment.tokens);
+    // 回退判定**在建宿主之前**：F1 的"整段零改动"要求页面在判定失败后与翻译前逐字节相同，
+    // 而一旦建了宿主就已经改了 DOM（藏原文、插节点、打标记），只能撤、不能"没改过"。
+    if (this.fallbackIfTokensMismatch(segment.id, state, text)) return;
+    if (this.mode === 'translated-only' && !segment.keepOriginalLinks) {
       this.mountTranslatedOnly(segment, state, text);
       return;
     }
     this.setContent(this.ensureHost(segment), state, text);
+  }
+
+  /**
+   * 剪掉「宿主已经不在文档里」的账，返回剪掉的条数。
+   *
+   * 为什么需要它：`hosts` / `hiddenOriginals` 只在 `revertSegment()` 与 `restore()` 里删，
+   * 但页面自己也会把宿主带走——SPA 换路由、列表重渲染、`innerHTML = ''`，那一整块
+   * （我们插的宿主 + 藏在里面的原文）都会脱离文档。两张表仍然持有它们：宿主、shadow root、
+   * 被搬走的原文节点全都活在这份引用里，直到用户按 `Alt+W` 还原。增长是**结构性**的
+   * ——每段一条、没有任何回收路径，一个滚一天的列表页就是几千条（泄漏速率未测）。
+   *
+   * 为什么不能换成 `WeakMap`：`restore()` 必须能遍历（见 `hiddenOriginals` 的注释）。
+   * 所以改成「定期把已经脱离文档的条目剪掉」：脱离文档的宿主里那份原文同样不可达，
+   * 剪掉不影响还原——本来也没有可还原的位置了。
+   *
+   * **顺手摘掉原文元素上的 `data-jy-translated`**：宿主被带走、元素本身还在时（页面重渲染
+   * 了内容但留下了容器），那个标记会让采集端把这一整棵子树当成"已翻译"永久跳过。
+   * 标记是「这一段的译文正挂在页面上」的断言，宿主都不在了，断言就不成立。
+   *
+   * 与 `revertSegment` 的一处不同：那里的 `tokenPlans` 刻意保留（那一段还会
+   * 被重试，删了会让重试把 `{{1}}` 按字面显示）；这里宿主已经脱离文档，任何迟到的译文都
+   * 落不到页面上（`update()` 按 `hosts` 找落点），快照留着只是账。
+   */
+  pruneDetached(): number {
+    let removed = 0;
+    for (const [id, host] of this.hosts) {
+      if (host.isConnected) continue;
+      const record = this.hiddenOriginals.get(id);
+      /**
+       * 摘标记要按 `data-jy-id` 回到**文档里**找那个元素：双语模式压根没有
+       * `hiddenOriginals` 记录（原文一直可见），而它同样在元素上写了 `data-jy-translated`
+       * （见 `ensureHost`）。只认记录会让双语模式下被移走的段落永久停在"已翻译"。
+       */
+      const element =
+        this.document.querySelector(`[data-jy-id="${escapeAttributeValue(id)}"]`) ?? record?.element;
+      // 只摘标记，不搬节点：原文就在这个已脱离文档的宿主里，搬回去也没有可见的位置。
+      element?.removeAttribute('data-jy-translated');
+      this.hosts.delete(id);
+      this.hiddenOriginals.delete(id);
+      this.tokenPlans.delete(id);
+      removed += 1;
+    }
+    return removed;
+  }
+
+  /**
+   * F1（已拍板）：占位符数或编号对不上 ⇒ **整段零改动**。
+   *
+   * 零改动 = 不创建宿主、不 attachShadow、不搬动任何原文节点、不写 `data-jy-translated`、
+   * 不抛错、不重试、不写缓存（缓存在后台，这里根本没有缓存可写）——**该段保持原文可见**。
+   * 已经挂过宿主的段（先排队后落地那条真实链路）则由 {@link revertSegment} 撤回到翻译前，
+   * 净结果同样是零改动。
+   *
+   * 为什么是"整段不动"而不是"把 token 抠掉照样翻"：模型既然没照抄占位符，它输出的那段
+   * 译文里词序与语义都不再可信（`Call {{1}} once` 被翻成"调用一次渲染"，`useEffect` 没了，
+   * 而它恰恰是这句里唯一不能丢的词）。显示它等于替模型背书——那是 v0.1.0 缺陷的另一种形态。
+   *
+   * @returns true = 判定为回退，调用方**必须立刻 return**（一个字都不许再动 DOM）。
+   */
+  private fallbackIfTokensMismatch(segmentId: string, state: RenderState, text?: string): boolean {
+    // 只有"要落地译文"这一步才有占位符可对；排队 / 翻译中 / 失败态都没有译文。
+    if (state !== 'done' || text === undefined) return false;
+    const tokens = this.tokenPlans.get(segmentId);
+    if (tokens === undefined) return false;
+    if (planTokenized(text, tokens) !== null) return false;
+
+    // 只在**首次**判定时回调：这个数是"回退了多少段"，缓存也只该删一次
+    // （删两次无害——后台那条是幂等的——但重复的消息是白跑一趟）。
+    const isFirst = !this.tokenFallbackIds.has(segmentId);
+    this.tokenFallbackIds.add(segmentId);
+    this.revertSegment(segmentId);
+    if (isFirst) this.onTokenFallback?.(segmentId);
+    return true;
+  }
+
+  /**
+   * 把一段撤回到**翻译前**：摘掉宿主、把藏起来的原文搬回原位、清掉"已翻译"标记与方案快照。
+   *
+   * 搬回原位走的是 {@link unwrapOriginals}（与 `restore()` 同一条路径），所以回到的是
+   * 同一批节点、同一个位置、同样的文本节点边界——不是"看起来像原文"的重建副本。
+   */
+  private revertSegment(segmentId: string): void {
+    const record = this.hiddenOriginals.get(segmentId);
+    if (record !== undefined) {
+      for (const span of record.spans) this.unwrapOriginals(span);
+      record.element.removeAttribute('data-jy-translated');
+      this.hiddenOriginals.delete(segmentId);
+    }
+    const host = this.hosts.get(segmentId);
+    if (host !== undefined) {
+      host.remove();
+      this.hosts.delete(segmentId);
+    }
+    // 隐藏容器为空（一个字都没搬走）时也要把标记摘掉：留着它，这一段在增量轮与
+    // 重扫里都会被采集端当成"已翻译"跳过——那才是真正的"永久不翻"。
+    const element = this.document.querySelector(`[data-jy-id="${escapeAttributeValue(segmentId)}"]`);
+    element?.removeAttribute('data-jy-translated');
+    // `tokenPlans` **刻意不删**：这一段可能还会被重试（用户点重试、增量重扫），
+    // 那时译文也许就照抄了占位符，删掉快照会让那一轮把 `{{1}}` 按字面显示出来。
+    // 快照本身不碰 DOM，留着没有代价；`restore()` 统一清。
   }
 
   /**
@@ -194,8 +305,65 @@ export class DomRenderer {
       const body = host.shadowRoot?.querySelector('.jy-body');
       if (body === null || body === undefined) continue;
       if (!body.classList.contains('jy-pending') || body.classList.contains('jy-queued')) continue;
+      clearMathSlots(host);
       body.textContent = `重试中(第 ${String(attempt)} 次)`;
     }
+  }
+
+  /**
+   * 排一段**稍后挂载**（T2 的分批挂载）：首屏内同步，其余按文档序每帧推进。
+   *
+   * 与 `mount()` 的差别只有"什么时候真的挂"：token 登记表在这里**照常**登记
+   * （`mount()` 里那一行复制过来）——它记的是"这段有没有 token"，与挂不挂无关，
+   * 而漏登记会让稍后的还原路径把 `{{n}}` 按字面显示出来。
+   */
+  mountDeferred(segment: ExtractedSegment, state: RenderState = 'queued', text?: string): void {
+    if (segment.tokens !== undefined) this.tokenPlans.set(segment.id, segment.tokens);
+    this.deferredPending.set(segment.id, { segment, state, text });
+    this.ensureScheduler().add(segment);
+  }
+
+  /** 立刻挂载这一段（摘出队列 + 走一次正常的 `mount()`）。 */
+  private mountPendingNow(id: string): void {
+    const entry = this.deferredPending.get(id);
+    if (entry === undefined) return;
+    this.deferredPending.delete(id);
+    this.scheduler?.remove(entry.segment);
+    // 已经挂上了（重试 / 增量重扫都可能重复排同一段）：不再挂第二次。
+    if (this.hosts.has(id)) return;
+    this.mount(entry.segment, entry.state, entry.text);
+  }
+
+  /** 把队列里剩下的**全部同步挂完**，返回这次挂载的段数（没有调度器时是 0）。 */
+  flushMount(): number {
+    return this.scheduler?.flush() ?? 0;
+  }
+
+  /**
+   * 丢弃队列里剩下的一切，返回丢弃的段数（一个都不会被挂载）。
+   *
+   * `restore()` 用的就是它：把待挂载项留到下一个 rAF，会在还原**之后**又插一批宿主出来——
+   * 那正是"还原后页面上还有宿主"这个 bug 的形状。
+   */
+  cancelDeferredMount(): number {
+    const dropped = this.scheduler?.cancel() ?? 0;
+    this.deferredPending.clear();
+    return dropped;
+  }
+
+  /** 还没挂载的段数（诊断与测试读它）。 */
+  get pendingMounts(): number {
+    return this.deferredPending.size;
+  }
+
+  private ensureScheduler(): MountScheduler {
+    if (this.scheduler !== null) return this.scheduler;
+    this.scheduler = createMountScheduler({
+      mount: (segment) => this.mountPendingNow(segment.id),
+      // 视口高度读不到（jsdom / 无窗口）时 `mount-scheduler` 一律按首屏处理 ⇒ 全同步挂载。
+      viewportHeight: () => this.document.defaultView?.innerHeight ?? 0,
+    });
+    return this.scheduler;
   }
 
   /**
@@ -203,8 +371,12 @@ export class DomRenderer {
    *
    * 只动当前处于排队态的宿主：已经出译文或已失败的段不能被一次迟到的"开始请求"
    * 倒回成占位文本（那会把用户正在读的内容抹掉，比不升级糟得多）。
+   *
+   * **发请求先把这一批的宿主挂上**（T2）：分批挂载意味着宿主可能还没挂，而请求回来了
+   * `update()` 找不到落点就会把那句译文丢掉。一批最多十来段，同步挂它们不会造成长任务。
    */
   startFetching(segmentIds: string[]): void {
+    for (const id of segmentIds) this.mountPendingNow(id);
     for (const id of segmentIds) {
       const host = this.hosts.get(id);
       if (host === undefined) continue;
@@ -216,6 +388,9 @@ export class DomRenderer {
   update(segmentId: string, text: string): void {
     const host = this.hosts.get(segmentId);
     if (!host) return;
+    // F1：真实链路是「先 mount('queued') 建宿主 → 后 update('done') 落地译文」，
+    // 所以判定失败时宿主已经在了——这里撤回到翻译前，净结果与"从没改过"相同。
+    if (this.fallbackIfTokensMismatch(segmentId, 'done', text)) return;
     // 重试成功：原文重新藏起来，让位给译文（失败时曾被放回来，见 fail）。
     this.setOriginalsHidden(segmentId, true);
     this.setContent(host, 'done', text);
@@ -234,7 +409,7 @@ export class DomRenderer {
     const host = this.hosts.get(segmentId);
     if (!host) return;
     // **失败时把原文放回来。** 仅译文模式下原文本来是藏着的，一旦整页失败（没填 Key、
-    // 断网、限流），页面上就只剩一片红字——用户连想读的原文都看不见，得先按 Alt+T 才能读。
+    // 断网、限流），页面上就只剩一片红字——用户连想读的原文都看不见，得先按 Alt+W 才能读。
     // 那比"遮挡"更糟：遮挡只是多了一倍文字，这个是把内容整个拿走了。
     // 重试成功时 update() 会重新藏起来。
     this.setOriginalsHidden(segmentId, false);
@@ -275,9 +450,6 @@ export class DomRenderer {
     }
 
     const host = this.createHost(segment.id);
-    // 链接方案必须在 hideOriginals 把 <a> 搬进隐藏 span **之前**定下来（见 linkPlans 注释）。
-    const plan = this.planLinkWrapping(segment);
-    if (plan !== undefined) this.linkPlans.set(segment.id, plan);
     this.hideOriginals(segment, host);
 
     // 标记原文已翻译：即使后续被重复采集，extractor 也会跳过它（与双语模式同一条规则）。
@@ -312,12 +484,17 @@ export class DomRenderer {
     const element = segment.element;
     const anchor = segment.anchor;
     const wholeElement = anchor.kind === 'auto';
-    const nodes: Node[] = wholeElement ? Array.from(element.childNodes) : this.runNodes(element, anchor.node);
+    // 这一段有没有 token ⇒ 行内 `<code>` 算不算"承载文字"。算（分词）才会被搬进隐藏容器；
+    // 不算就会留在原位可见——那正是 v0.1.0 把标识符甩到句末的形态。
+    const tokenize = segment.tokens?.some((token) => token.kind !== 'link') ?? false;
+    const nodes: Node[] = wholeElement
+      ? Array.from(element.childNodes)
+      : this.runNodes(element, anchor.node, tokenize);
 
     const styleOf = createStyleLookup();
     const groups: Node[][] = [];
     for (const node of nodes) {
-      if (!carriesVisibleText(node, styleOf)) continue;
+      if (!carriesVisibleText(node, styleOf, tokenize)) continue;
       const current = groups[groups.length - 1];
       const last = current?.[current.length - 1];
       // 「连续」= 文档序上直接相邻；中间夹着留底节点就另起一个容器。
@@ -349,76 +526,6 @@ export class DomRenderer {
   }
 
   /**
-   * 判定"这一段几乎全部来自同一个链接"，并抄下把译文渲染成链接所需的信息。
-   *
-   * 三条闸，缺一不包（保持纯文本现状）：
-   * 1. 本段范围内**恰好一个** `<a href>`——多个链接时译文该整体指向谁没有答案；
-   *    且它必须**可见**（隐藏子树里的链接没有文字进过段文本，采集端同一口径排除，
-   *    不然会把它错算进"恰好一个"或搅黄占比）。
-   * 2. 链接可见文本长度占段文本长度 **≥ 0.6**（见 {@link LINK_WRAPPING_MIN_SHARE}）。
-   * 3. href 过协议白名单（见 {@link resolveSafeHref}）。
-   *
-   * 范围按段落形态收紧到"真正属于这一段的节点"：整元素段落查元素子树（含元素自身——
-   * 段落本身就是 `<a>` 的形态也存在）；松散文本段只查它自己那一串节点，
-   * 兄弟段落里的链接绝不串台（与 {@link runNodes}/hideOriginals 同一份节点判据）。
-   */
-  private planLinkWrapping(segment: ExtractedSegment): LinkPlan | undefined {
-    const candidates = this.segmentLinks(segment).filter((link) => this.linkVisibleInSegment(link, segment));
-    if (candidates.length !== 1) return undefined;
-    const link = candidates[0] as Element;
-
-    const [linkText, segmentText] = [
-      normalizeText(inlineText(link, createStyleLookup())),
-      normalizeText(segment.text),
-    ];
-    if (linkText === '' || segmentText === '') return undefined;
-    if (linkText.length / segmentText.length < LINK_WRAPPING_MIN_SHARE) return undefined;
-
-    const href = resolveSafeHref(link.getAttribute('href'), this.document.baseURI);
-    if (href === null) return undefined;
-
-    // Shadow DOM 把页面 CSS 隔离在门外：不抄的话用户看到的是默认色、没有下划线——
-    // 这正是要修的事故本身。趁链接还在原位，把它的 color / text-decoration-line 抄下来。
-    const computed = link.ownerDocument.defaultView?.getComputedStyle(link);
-    return {
-      href,
-      color: computed?.color ?? '',
-      textDecorationLine: computed?.textDecorationLine ?? '',
-    };
-  }
-
-  /** 段落范围内所有带 href 的 `<a>`（嵌套不可能，节点两两不相交，无需去重）。 */
-  private segmentLinks(segment: ExtractedSegment): Element[] {
-    const found: Element[] = [];
-    const consider = (element: Element): void => {
-      if (element.matches('a[href]')) found.push(element);
-      found.push(...Array.from(element.querySelectorAll('a[href]')));
-    };
-    if (segment.anchor.kind === 'auto') {
-      consider(segment.element);
-    } else {
-      for (const node of this.runNodes(segment.element, segment.anchor.node)) {
-        if (node.nodeType === Node.ELEMENT_NODE) consider(node as Element);
-      }
-    }
-    return found.filter((link) => link.closest('[data-jy-root]') === null);
-  }
-
-  /**
-   * 链接在**本段范围内**有效可见：从自身向上查到段落元素为止（含），任一环被
-   * extractor 的 `isHidden` 判隐藏就不算——"藏着的链接不该参与是否包链接的判断"，
-   * 与采集端"隐藏子树一个字都不采"共用同一份隐藏判据。
-   */
-  private linkVisibleInSegment(link: Element, segment: ExtractedSegment): boolean {
-    const styleOf = createStyleLookup();
-    for (let node: Element | null = link; node !== null; node = node.parentElement) {
-      if (isHidden(node, styleOf)) return false;
-      if (node === segment.element) return true;
-    }
-    return false;
-  }
-
-  /**
    * 松散文本段（`anchor.kind === 'before'`）自己那一串原文节点。
    *
    * 从锚点（本段之后的下一个节点）往前收，**只收采集端算进这一段的节点**：判据直接复用
@@ -429,7 +536,7 @@ export class DomRenderer {
    * 都是块级边界（或内部含块级后代的透明包裹），`inlineText` 对它恒为空串。
    * 停早了只是这一小段仍显示原文（还能忍），停晚了就是整块内容凭空消失。
    */
-  private runNodes(element: HTMLElement, anchorNode: Node | null): Node[] {
+  private runNodes(element: HTMLElement, anchorNode: Node | null, tokenize = false): Node[] {
     const nodes: Node[] = Array.from(element.childNodes);
     const end =
       anchorNode !== null && anchorNode.parentNode === element ? nodes.indexOf(anchorNode) : nodes.length;
@@ -448,7 +555,9 @@ export class DomRenderer {
       const child = node as Element;
       // `<br>` 是硬换行也是段边界；插件自己的 span/宿主一律不碰。
       if (child.nodeName === 'BR' || child.hasAttribute('data-jy-root')) break;
-      if (inlineText(child, styleOf) === '') break;
+      // 与 `hideOriginals` 复用同一份 `carriesVisibleText` 口径：行内代码、纯 SVG 公式、
+      // 以及包裹行内公式的 `<em>`/`<span>` 都能在松散文本段里被一并收进隐藏容器。
+      if (!carriesVisibleText(child, styleOf, tokenize)) break;
       start -= 1;
     }
     return nodes.slice(start, end);
@@ -478,7 +587,7 @@ export class DomRenderer {
     const existing = this.hosts.get(segment.id);
     if (existing) return existing;
 
-    const host = this.createHost(segment.id);
+    const host = this.createHost(segment.id, 'bilingual');
     if (segment.anchor.kind === 'before') {
       // 松散文本段落：落点由采集端显式给出——容器内部、anchor.node 之前；node 为 null 就追加到末尾。
       // 容器里可能同时有好几段松散文本，只有显式落点才能保证译文与原文同序。
@@ -504,19 +613,29 @@ export class DomRenderer {
     return host;
   }
 
-  private createHost(segmentId: string): HTMLElement {
+  private createHost(segmentId: string, mode = this.mode): HTMLElement {
     const host = this.document.createElement(HOST_TAG);
     host.setAttribute('data-jy-root', '');
     host.setAttribute('data-jy-for', segmentId);
 
     const shadow = host.attachShadow({ mode: 'open' });
-    const style = this.document.createElement('style');
     // 双语模式要"看得出这是译文"，仅译文模式要"看不出这不是原文"——两套诉求相反，
     // 共用一份样式就会互相破坏（详见 styles.ts 里 TRANSLATION_INLINE_CSS 的注释）。
-    style.textContent = this.mode === 'translated-only' ? TRANSLATION_INLINE_CSS : TRANSLATION_CSS;
+    const css = mode === 'translated-only' ? TRANSLATION_INLINE_CSS : TRANSLATION_CSS;
+    // T2：优先用**共享**的构造式样式表（每个 document、每种模式只解析一次）。
+    // 拿不到（jsdom / 老浏览器）就退回每个宿主一份 `<style>` —— 共享是优化，不是前提。
+    const sheet = getSharedSheet(this.document, mode);
+    if (sheet !== null && 'adoptedStyleSheets' in shadow) {
+      // **同步**赋值：先挂宿主后补样式会出现一帧无样式译文，那正是 T2 要消掉的闪动。
+      shadow.adoptedStyleSheets = [sheet];
+    } else {
+      const style = this.document.createElement('style');
+      style.textContent = css;
+      shadow.append(style);
+    }
     const body = this.document.createElement('span');
     body.className = 'jy-body';
-    shadow.append(style, body);
+    shadow.append(body);
     return host;
   }
 
@@ -525,6 +644,9 @@ export class DomRenderer {
     const body = host.shadowRoot?.querySelector('.jy-body');
     if (!body) return;
 
+    // 错误态 / loading 态 / 重试态 / 重绘都会先清掉上一次 Light DOM 里的公式 slot 包装，
+    // 否则会残留已不再显示的公式节点。
+    clearMathSlots(host);
     body.textContent = '';
     body.className = 'jy-body';
     if (state === 'queued') {
@@ -563,17 +685,16 @@ export class DomRenderer {
       body.append(button);
       return;
     }
-    // 双语模式下没有段落登记过链接方案（只有仅译文模式会写 linkPlans），这段天然短路。
-    const plan = this.linkPlans.get(host.getAttribute('data-jy-for') ?? '');
-    if (plan !== undefined) {
-      // 译文进链接：仍然一律 textContent，绝不 innerHTML——包的是我们自己的 <a> 壳，
-      // 里面只有引擎返回的字符。
-      const anchor = this.document.createElement('a');
-      anchor.setAttribute('href', plan.href);
-      if (plan.color !== '') anchor.style.color = plan.color;
-      if (plan.textDecorationLine !== '') anchor.style.textDecorationLine = plan.textDecorationLine;
-      anchor.textContent = text ?? '';
-      body.append(anchor);
+    // 占位符还原（T1 成功路径）：译文里的 `{{n}}` 换回带样式的行内 token 节点。
+    const segmentId = host.getAttribute('data-jy-for') ?? '';
+    const tokens = this.tokenPlans.get(segmentId);
+    if (tokens !== undefined) {
+      const restored = renderTokenized(body, this.document, text ?? '', tokens, host);
+      if (restored !== null) return;
+      // F1 整段零改动（已拍板）：走到这里 = 译文里的占位符与送出去的对不上
+      // （模型吞掉 / 改写 / 多给一个）。一个字都不写，直接返回——
+      // 宿主本该已被 mount()/update() 撤掉，这里是第二道闸：绝不把占位符按字面显示给用户。
+      this.tokenFallbackIds.add(segmentId);
       return;
     }
     body.textContent = text ?? '';
@@ -587,9 +708,12 @@ export class DomRenderer {
    * 全都原样回来，`outerHTML` 与翻译前逐字节相同。
    */
   restore(): void {
+    // 待挂载的一律先丢掉：留到下一个 rAF 会在还原之后又插一批宿主出来。
+    this.cancelDeferredMount();
     for (const host of this.hosts.values()) host.remove();
     this.hosts.clear();
-    this.linkPlans.clear();
+    this.tokenPlans.clear();
+    this.tokenFallbackIds.clear();
 
     for (const { element, spans, wholeElement } of this.hiddenOriginals.values()) {
       // 页面在翻译之后重建过节点时，缓存的引用指向的是脱离文档的孤儿：

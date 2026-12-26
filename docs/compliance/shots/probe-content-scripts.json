@@ -1,0 +1,19 @@
+{
+  "purpose": "判定 chrome.permissions.getAll().origins 里的全站来源：content_scripts.matches 还是 optional_host_permissions",
+  "method": "同一份 dist 的两个临时副本，各自删掉 optional_host_permissions 后用 Extensions.loadUnpacked 加载，读 getAll()",
+  "readings": [
+    {
+      "variant": "A: 删 optional_host_permissions，content_scripts.matches 仍为 http://*/* + https://*/*",
+      "getAll": { "origins": ["http://*/*", "https://*/*"], "permissions": ["activeTab", "contextMenus", "storage"] },
+      "detailPage": "有权访问的网站 = 在所有网站上"
+    },
+    {
+      "variant": "B: 删 optional_host_permissions，content_scripts.matches 收窄为 https://example.com/*",
+      "getAll": { "origins": ["https://example.com/*"], "permissions": ["activeTab", "contextMenus", "storage"] },
+      "detailPage": "自动允许访问以下网站 = https://example.com/*"
+    }
+  ],
+  "conclusion": "origins 随 content_scripts.matches 变动 ⇒ 在 Chrome 156 上静态 content_scripts 的站点访问**会**出现在 getAll().origins 中",
+  "chrome": "Chrome/156.0.8078.47",
+  "at": "2026-10-25"
+}

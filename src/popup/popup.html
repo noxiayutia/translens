@@ -2,39 +2,31 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <link rel="icon" type="image/png" href="../icons/32.png" />
     <link rel="stylesheet" href="./popup.css" />
     <title>TransLens</title>
   </head>
   <body>
     <header class="header">
-      <span class="brand">
-        <!-- 与扩展图标同形的内联标记（象牙底 + 碳黑透镜盘 + 镂空弧笔 T）。
-             这里画的就是工具栏上那个图标，用户一眼能把弹窗和图标对上。 -->
-        <svg class="brand-mark" width="18" height="18" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-          <rect x="1" y="1" width="30" height="30" rx="7" fill="#f2efe6" />
-          <circle cx="16" cy="16" r="9" fill="#0d0d10" />
-          <g fill="#f2efe6">
-            <path d="M 9.28 14.08 Q 16 8.64 22.72 14.08 Q 16 12.16 9.28 14.08 Z" />
-            <rect x="14.8" y="12.16" width="2.4" height="8.32" />
-          </g>
-        </svg>
-        <span class="brand-name">TransLens</span>
-      </span>
+      <picture class="brand">
+        <source media="(prefers-color-scheme: dark)" srcset="../icons/foldwing-dark.svg" />
+        <img src="../icons/foldwing.svg" alt="TransLens" />
+      </picture>
       <button id="open-options" class="icon-button" type="button" title="设置" aria-label="设置">
-        <svg class="icon-button-mark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-          <circle cx="12" cy="12" r="3.2" />
-          <path d="M12 2.8v2.4M12 18.8v2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M2.8 12h2.4M18.8 12h2.4M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7" />
+        <svg class="icon-button-mark" width="20" height="20" viewBox="0 -1 24 26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="m9.5 4 .8-2h3.4l.8 2 2 .85 2-.85 2.5 2.5-.85 2 .85 2 2 .8v3.4l-2 .8-.85 2 .85 2-2.5 2.5-2-.85-2 .85-.8 2h-3.4l-.8-2-2-.85-2 .85L3 19.5l.85-2-.85-2-2-.8v-3.4l2-.8.85-2L3 6.5 5.5 4l2 .85Z" transform="translate(0 -1)"/>
+          <circle cx="12" cy="12" r="3.5"/>
         </svg>
       </button>
     </header>
 
     <button id="toggle" class="primary" type="button">翻译此页</button>
-    <p id="status" class="status"></p>
+    <p role="status" id="status" class="status"></p>
 
-    <!-- 站点规则状态行：只在命中「永不翻译」时出现，否则整行 hidden。
-         不用空文案占位——那会在主按钮下面撑出一段无意义留白。 -->
+    <!-- 站点规则状态行：命中「永不翻译」或范围规则（仅翻正文 / 翻译整页）时出现，否则整行 hidden。
+         不用空文案占位——那会在主按钮下面撑出一段无意义留白。文案由 popup.ts 按命中规则写入。 -->
     <p id="site-rule-hint" class="hint" hidden>
-      此站已设为「永不翻译」。
+      <span class="site-rule-text">此站已设为「永不翻译」。</span>
       <button id="site-rule-unblock" class="link" type="button">解除</button>
     </p>
 
@@ -70,9 +62,24 @@
     <div class="group">
       <p class="group-title">翻译</p>
 
+      <!-- 「仅正文 / 整页」：**只对当前这一页**生效的一次性切换（不写设置、不写站点规则，
+           刷新即回到设置里那一档）。选项写死在这里而不是由脚本填充：两项是固定的。 -->
+      <label class="field">
+        <span>本页范围</span>
+        <select id="page-scope">
+          <option value="content">仅正文</option>
+          <option value="full">整页</option>
+        </select>
+      </label>
+
       <label class="field">
         <span>目标语言</span>
         <select id="target-lang"></select>
+      </label>
+
+      <label class="field">
+        <span>翻译风格</span>
+        <select id="prompt-preset"></select>
       </label>
 
       <label class="field">

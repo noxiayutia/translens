@@ -1,6 +1,7 @@
 // src/options/sections/cache.ts
 //
-// §3.7 缓存与请求：三个统计数字、缓存上限、清除按钮，`<details>` 里放并发与批量三项。
+// §3.7 缓存与请求：四个统计数字（条数 / 本地占用 / 上限 / 并发）、缓存上限、保留天数、
+// 清除按钮，`<details>` 里放并发与批量三项。
 //
 // 两条纪律：
 // 1. **清除要清两层**（持久层 + 会话层），报的数是两层合计——只清持久层的话，用户点完
@@ -9,16 +10,18 @@
 //    就是界面撒谎。写回后一律把**生效值**读回来填进输入框。
 import { TranslationCache } from '../../core/cache';
 import { chromeArea } from '../../shared/chrome-area';
-import type { Settings } from '../../shared/settings';
+import { CACHE_TTL_DAYS_OPTIONS, type Settings } from '../../shared/settings';
 import { describe, runSafely, setStatus } from '../dom';
 import type { Section, SectionContext } from '../section';
 // 这句话只有一个来源：`store.ts` 导出的 `NOT_LOADED`。
 import { NOT_LOADED } from '../store';
 
 const statCached = document.getElementById('stat-cached') as HTMLElement;
+const statBytes = document.getElementById('stat-bytes') as HTMLElement;
 const statMax = document.getElementById('stat-max') as HTMLElement;
 const statConcurrency = document.getElementById('stat-concurrency') as HTMLElement;
 const maxEntriesInput = document.getElementById('cache-max-entries') as HTMLInputElement;
+const ttlSelect = document.getElementById('cache-ttl-days') as HTMLSelectElement;
 const concurrencyInput = document.getElementById('concurrency') as HTMLInputElement;
 const maxBatchCharsInput = document.getElementById('max-batch-chars') as HTMLInputElement;
 const maxSegmentsInput = document.getElementById('max-segments-per-batch') as HTMLInputElement;
@@ -52,28 +55,82 @@ function patchFor(field: NumberField, value: number): Partial<Settings> {
   return { maxSegmentsPerBatch: value };
 }
 
-/** 两层缓存的构造收在一处，免得两边的 maxEntries 参数漂移。 */
-function caches(maxEntries: number | undefined): { persistent: TranslationCache; session: TranslationCache } {
+/** 两层缓存的构造收在一处，免得两边的 maxEntries / ttlDays 参数漂移。 */
+function caches(
+  maxEntries: number | undefined,
+  ttlDays: number | undefined,
+): { persistent: TranslationCache; session: TranslationCache } {
   return {
-    persistent: new TranslationCache(chromeArea(chrome.storage.local), maxEntries),
-    session: new TranslationCache(chromeArea(chrome.storage.session), maxEntries),
+    persistent: new TranslationCache(chromeArea(chrome.storage.local), maxEntries, () => Date.now(), ttlDays),
+    session: new TranslationCache(chromeArea(chrome.storage.session), maxEntries, () => Date.now(), ttlDays),
   };
 }
 
 /** 已缓存段落数 = 两层各自真实条目数之和（与「清除」报的数是同一个口径）。 */
 async function countCached(maxEntries: number | undefined): Promise<number> {
-  const { persistent, session } = caches(maxEntries);
+  const { persistent, session } = caches(maxEntries, 0);
   const [persistentCount, sessionCount] = await Promise.all([persistent.count(), session.count()]);
   return persistentCount + sessionCount;
 }
 
-/** 把三个统计数字与四个输入框刷成当前设置的样子。 */
+/**
+ * 「本地占用」：`chrome.storage.local.getBytesInUse(null)` 的全量读数（**含设置与档案**，
+ * 不只是缓存条目——标成"含设置"是为了不让人拿它当缓存大小）。
+ *
+ * 5 秒内存缓存是硬要求不是优化：`getBytesInUse` 会把整个存储区读一遍算字节数，而
+ * `refreshStats()` 在挂载、清除、改保留期后都会调一次；没有缓存时"打开设置页点两下"
+ * 就会连着扫几遍几千条缓存。
+ *
+ * 拿不到 API（`chrome-stub` 与某些环境没有 `getBytesInUse`）或读失败时返回 `null`，
+ * 界面显示 `—`——**绝不显示成 0**：0 是"本地什么都没有"，那是一句完全不同的话。
+ */
+const BYTES_CACHE_MS = 5000;
+let bytesCache: { at: number; value: number | null } | null = null;
+
+async function usedBytes(): Promise<number | null> {
+  const area = chrome.storage.local as typeof chrome.storage.local & {
+    getBytesInUse?: (keys: string[] | null) => Promise<number>;
+  };
+  if (typeof area.getBytesInUse !== 'function') return null;
+  const now = Date.now();
+  if (bytesCache !== null && now - bytesCache.at < BYTES_CACHE_MS) return bytesCache.value;
+  try {
+    const value = await area.getBytesInUse(null);
+    bytesCache = { at: now, value };
+    return value;
+  } catch {
+    bytesCache = { at: now, value: null };
+    return null;
+  }
+}
+
+/** 字节数的人读形状：1 位小数 + 单位；`null`（读不到）显示成 `—`。 */
+function formatBytes(bytes: number | null): string {
+  if (bytes === null) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** 保留天数的界面文案：存储里是数字，界面上要说人话。 */
+function ttlLabel(days: number): string {
+  return days === 0 ? '永久保留' : `${days} 天`;
+}
+
+/** 把四个统计数字与四个输入框刷成当前设置的样子。 */
 async function refreshStats(ctx: SectionContext): Promise<void> {
   const current = ctx.settings();
   if (current === null) return;
   statMax.textContent = String(current.cacheMaxEntries);
   statConcurrency.textContent = String(current.concurrency);
   for (const entry of NUMBER_FIELDS) entry.input.value = String(current[entry.field]);
+  // 保留天数：认不出来的值（理论上进不来，`mergeSettings` 只放四个合法值）落到默认档，
+  // 不然选择框会显示成空白——那比显示错的更让人以为设置丢了。
+  ttlSelect.value = String(
+    (CACHE_TTL_DAYS_OPTIONS as readonly number[]).includes(current.cacheTtlDays)
+      ? current.cacheTtlDays
+      : 30,
+  );
   try {
     statCached.textContent = String(await countCached(current.cacheMaxEntries));
   } catch (raw) {
@@ -81,6 +138,9 @@ async function refreshStats(ctx: SectionContext): Promise<void> {
     statCached.textContent = '—';
     setStatus(cacheStatus, 'err', `读取缓存条数失败：${describe(raw)}`);
   }
+  // 字节数失败不进状态行：它是个参考值，为了它把状态行占住会盖掉"已清除 N 条"这种
+  // 用户这一下的直接反馈。读不到就显示 `—`。
+  statBytes.textContent = formatBytes(await usedBytes());
 }
 
 /**
@@ -91,15 +151,60 @@ async function refreshStats(ctx: SectionContext): Promise<void> {
  * 同源），可以直接访问 `chrome.storage.session`，不需要绕道后台消息。
  */
 async function handleClearCache(ctx: SectionContext): Promise<void> {
-  const { persistent, session } = caches(ctx.settings()?.cacheMaxEntries);
+  // 清除不涉及时间淘汰，ttlDays 传 0（永久）即可——这里只用到 `clear()`。
+  const { persistent, session } = caches(ctx.settings()?.cacheMaxEntries, 0);
   const [persistentBefore, sessionBefore] = await Promise.all([persistent.count(), session.count()]);
   await Promise.all([persistent.clear(), session.clear()]);
   const cleared = persistentBefore + sessionBefore;
+  // 刚删过东西：字节数缓存必须失效，否则「本地占用」还会显示删除前的数字（最多 5 秒）。
+  bytesCache = null;
   // 统计跟着走：清完还显示旧条数，用户会以为按钮没生效。
   // 顺序是"先刷数字、再写结果"：`refreshStats` 只在数不出来时写状态行，而按钮的结果是
   // 用户这一下的直接反馈，必须留在最上面（数不出来时统计本身就显示成 `—`，看得出来）。
   await refreshStats(ctx);
-  setStatus(cacheStatus, 'ok', cleared === 0 ? '缓存本来就是空的' : `已清除 ${cleared} 条翻译缓存`);
+  setStatus(
+    cacheStatus,
+    'ok',
+    cleared === 0 ? '缓存本来就是空的' : `已清除 ${cleared} 条翻译缓存（重新翻译会消耗额度）`,
+  );
+}
+
+/**
+ * 改保留天数：落盘 → **立刻按新保留期对账一次** → 刷统计。
+ *
+ * 为什么要在这里 prune 而不是只靠 service worker：SW 只在启动时对账。用户把 30 天改成 7 天，
+ * 若不在这一下生效，界面上"已缓存段落"还挂在旧数字上，用户会以为设置没起作用——而它确实
+ * 要等下一次 SW 启动才生效。这里 prune 的代价是一次全量扫描，发生在用户的一次显式操作里。
+ */
+function handleTtlChange(ctx: SectionContext): Promise<void> {
+  return (async () => {
+    const current = ctx.settings();
+    if (current === null) {
+      setStatus(cacheStatus, 'err', NOT_LOADED);
+      return;
+    }
+    const parsed = Number(ttlSelect.value);
+    const ok = await ctx.save(cacheStatus, '保存保留天数失败', { cacheTtlDays: parsed });
+    const after = ctx.settings();
+    if (after === null) return;
+    if (!ok) {
+      // 写失败：拨回真正生效的那一档，别让选择框停在一个没生效的值上。
+      ttlSelect.value = String(current.cacheTtlDays);
+      return;
+    }
+    ttlSelect.value = String(after.cacheTtlDays);
+    const { persistent, session } = caches(after.cacheMaxEntries, after.cacheTtlDays);
+    await Promise.all([persistent.prune(), session.prune()]);
+    bytesCache = null;
+    await refreshStats(ctx);
+    setStatus(
+      cacheStatus,
+      'ok',
+      after.cacheTtlDays === 0
+        ? '已改为永久保留：只受缓存上限约束'
+        : `已保存：超过 ${ttlLabel(after.cacheTtlDays)}未使用的译文会被清掉`,
+    );
+  })();
 }
 
 /** 数字控件的提交：非法拨回、合法写回、越界回填生效值。 */
@@ -151,6 +256,7 @@ export const cacheSection: Section = {
 
   bind(ctx: SectionContext): void {
     clearCacheButton.addEventListener('click', () => runSafely(cacheStatus, '清除缓存失败', () => handleClearCache(ctx)));
+    ttlSelect.addEventListener('change', () => runSafely(cacheStatus, '保存保留天数失败', () => handleTtlChange(ctx)));
     for (const entry of NUMBER_FIELDS) {
       entry.input.addEventListener('change', () => commitNumber(ctx, entry.input, entry.field, entry.label));
     }

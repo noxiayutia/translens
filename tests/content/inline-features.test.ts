@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  *
  * 悬停/划词与内容脚本编排（index.ts）的接线测试（WU·Plan 2）：
- * 设置读取 → 挂/摘监听、后台消息链路（`TRANSLATE_TEXTS`）、右键菜单消息、
+ * 设置读取 → 挂/摘监听、后台 Port 链路、右键菜单消息、
  * `APPLY_SETTINGS` 的即时生效、还原时的浮层清理，以及本单元的验收重点——
  * **布局不变式**（一切浮层都挂在 documentElement 上，body 逐字节不动）。
  *
@@ -14,7 +14,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { installChromeStub, type ChromeStub } from '../helpers/chrome-stub';
 import { dispatchTrusted } from '../helpers/trusted-events';
-import { MSG } from '../../src/shared/messages';
+import { isStreamStart, MSG, STREAM_PORT, type TranslateTextsResponse } from '../../src/shared/messages';
 import { SETTINGS_KEY } from '../../src/shared/settings';
 
 type MessageListener = (message: unknown, sender: unknown, sendResponse: (response?: unknown) => void) => boolean | undefined;
@@ -36,6 +36,23 @@ async function loadContentScript(): Promise<{ worker: MockInstance<MessageListen
   contentListener = listener;
   const worker = vi.fn<MessageListener>(() => undefined);
   chromeStub.runtime.onMessage.addListener(worker);
+  // 两种通道共用同一个可延迟应答的测试引擎。
+  chromeStub.runtime.onConnect.addListener(port => {
+    expect(port.name).toBe(STREAM_PORT);
+    port.onMessage.addListener(start => {
+      if (!isStreamStart(start)) throw new Error('invalid start');
+      worker({ type: MSG.TRANSLATE_TEXTS, payload: { items: [{ id: 'inline', text: start.text }] } }, {}, raw => {
+        if (port.disconnected) return;
+        const response = raw as TranslateTextsResponse;
+        if (response.ok) port.postMessage({ type: 'done', text: response.results[0].text });
+        else port.postMessage({ type: 'error', code: response.code, message: response.message });
+      });
+    });
+  });
+  // T2：内容脚本改成**惰性化**——真实手势之后才读设置、才挂悬停/划词的监听。
+  // 真机上这就是"用户按下鼠标"那一下（武装点是 pointerdown，必须早于松手，
+  // 否则第一次划词会被吞掉）。不补这一步，本文件每一条正路都会静默失灵。
+  dispatchTrusted(window, new MouseEvent('pointerdown', { bubbles: true }));
   return { worker };
 }
 
@@ -206,7 +223,7 @@ describe('接线：设置决定监听器', () => {
     mount('<p>Hello world</p>');
     const { worker } = await loadContentScript();
     worker.mockImplementation(autoReply());
-    await settle(); // 等启动时那一次设置读取完成（挂监听）
+    await settle(); // 等上面那次手势触发的设置读取完成（挂监听）
 
     mockSelection('Hello world');
     mouseup();

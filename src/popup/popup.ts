@@ -1,11 +1,12 @@
 // src/popup/popup.ts
 import { LANGUAGES } from '../core/lang';
-import { isNeverTranslate, matchSiteRule } from '../core/site-rules';
+import { matchSiteRule, resolveEffectiveMainContentOnly } from '../core/site-rules';
 import { hasHostPermission, originPattern } from '../shared/host-permission';
-import { MSG, type PageState } from '../shared/messages';
+import { MSG, type PageState, type SetPageScopeResponse } from '../shared/messages';
 import {
   DISPLAY_MODES,
   NO_ENGINE_PROBLEM,
+  PROMPT_PRESETS,
   loadSettings,
   resolveEngine,
   saveSettings,
@@ -25,9 +26,18 @@ const statusText = document.getElementById('status') as HTMLParagraphElement;
 const siteRuleHint = document.getElementById('site-rule-hint') as HTMLParagraphElement;
 const siteRuleUnblock = document.getElementById('site-rule-unblock') as HTMLButtonElement;
 const displayModeSelect = document.getElementById('display-mode') as HTMLSelectElement;
+/**
+ * 「本页范围」下拉（T4）：**只对当前这一页**的一次性切换（仅正文 / 整页）。
+ *
+ * 它与上面那些控件不是一回事：显示模式、目标语言改的是**设置**（落盘、对所有页面生效），
+ * 这个下拉改的是"这一页下一次采集从哪里开始"——不落盘、不写站点规则、刷新即回到设置那一档。
+ * 所以它的显示值 = 当页覆盖（有则用）否则设置那一档，见 {@link renderPageScope}。
+ */
+const pageScopeSelect = document.getElementById('page-scope') as HTMLSelectElement;
 const hoverCheckbox = document.getElementById('hover-translate') as HTMLInputElement;
 const selectionCheckbox = document.getElementById('selection-translate') as HTMLInputElement;
 const targetLangSelect = document.getElementById('target-lang') as HTMLSelectElement;
+const promptPresetSelect = document.getElementById('prompt-preset') as HTMLSelectElement;
 const engineSelect = document.getElementById('engine') as HTMLSelectElement;
 
 /**
@@ -53,6 +63,22 @@ const TOGGLE_TIMEOUT_MS = 30_000;
 let settings: Settings;
 let pageState: PageState | null = null;
 let inFlight = true;
+/**
+ * 当页的临时作用域覆盖：`null` = 这一页**没被切换过**（下拉显示设置里那一档），
+ * `true` = 仅正文，`false` = 整页。
+ *
+ * **只在拿到页面回执后更新**：猜一个值写进去，下拉就会显示一个页面并不处于的档位，
+ * 而"弹窗说仅正文、页面其实翻的是整页"正是这个控件最容易出的假话。
+ */
+let pageScope: boolean | null = null;
+/**
+ * 当前活动标签页的主机名（站点规则与范围解析的唯一输入）。
+ *
+ * 由 `refreshSiteRuleHint()` 里唯一一次 `activeHostname()` 查询写入；拿不到或查询失败时
+ * 置回 `null`。`renderPageScope()` / `renderSiteRuleHint()` 都只读它，不再各自查一次
+ * 标签页（初始化时 `chrome.tabs.query` 的次数由测试钉死为 2 次）。
+ */
+let currentHost: string | null = null;
 
 function errorText(prefix: string, raw: unknown): string {
   return `${prefix}：${raw instanceof Error ? raw.message : String(raw)}`;
@@ -88,6 +114,9 @@ function engineOptions(next: Settings): Array<{ value: string; label: string }> 
 function applySettings(next: Settings): void {
   settings = next;
   fillSelect(displayModeSelect, DISPLAY_MODES, settings.displayMode);
+  // 「本页范围」不是设置项，但它的**兜底**来自设置（没被切换过时显示这一档），
+  // 所以设置一变（含保存失败回滚）它就得跟着重算一次。
+  renderPageScope();
   hoverCheckbox.checked = settings.hoverTranslate;
   selectionCheckbox.checked = settings.selectionTranslate;
   fillSelect(
@@ -95,12 +124,38 @@ function applySettings(next: Settings): void {
     LANGUAGES.map((lang) => ({ value: lang.code, label: lang.label })),
     settings.targetLang,
   );
-  fillSelect(engineSelect, engineOptions(settings), settings.engineId);
+  fillSelect(
+    promptPresetSelect,
+    PROMPT_PRESETS.map((preset) => ({ value: preset.value, label: preset.label })),
+    settings.promptPreset,
+  );
+  const engines = engineOptions(settings);
+  const selected = engines.some(option => option.value === settings.engineId);
+  if (engines.length && !selected) engines.unshift({ value: '', label: '请选择翻译引擎' });
+  fillSelect(engineSelect, engines, selected ? settings.engineId : '');
+  if (engines.length && !selected) engineSelect.options[0].disabled = true;
   // 一个档案都没有时整行隐藏：一个空下拉是"点了没得选"的死控件，那件事该由提示区说
   // （`renderEngineHint` 的 `engine === null` 那一支）。≥1 个档案时显示。
   engineField.hidden = settings.profiles.length === 0;
   renderModelSelect();
   renderEngineHint();
+}
+
+/**
+ * 「本页范围」下拉的显示值 = 最终生效档位，优先级为
+ * 当页临时覆盖（`pageScope`）> 站点规则（`content-only` / `full-page`）> 全局默认设置。
+ *
+ * 也用于**回滚**：切换没被页面确认时，下拉必须拨回"真正会生效的那一档"
+ * （停在用户刚拨的那一格等于宣称切换成功了，而那一次消息其实没有送达）。
+ */
+function renderPageScope(): void {
+  const effective = resolveEffectiveMainContentOnly(
+    settings.siteRules,
+    currentHost ?? '',
+    settings.mainContentOnly,
+    pageScope,
+  );
+  pageScopeSelect.value = effective ? 'content' : 'full';
 }
 
 async function activeTabId(): Promise<number | null> {
@@ -135,14 +190,42 @@ function reportSiteRuleFailure(raw: unknown): void {
 }
 
 /**
- * 命中 never 才显示提示行。判据的两个输入是"当前标签页的主机名"与"手里这份 `siteRules`"，
- * 任何一个变了都得重算——今天有两个调用点：`start()`（初始化）与解除按钮（改完规则）。
- * 将来若有第三处会改 `siteRules`，记得同样跟一次（"切标签页"不是调用点：真机上换标签页
- * 弹窗就已经关了，下次打开是重新初始化）。
+ * 按当前主机名命中的站点规则渲染提示行（`never` / `content-only` / `full-page`）。
  *
- * 只切 `hidden`，文案是 HTML 里写死的静态文本——命中与否是唯一变量，没有第二个要改的地方。
- * 但 `hidden` 与样式之间还隔着 `popup.css` 的 `.hint[hidden]`：`.hint` 是 flex 容器，
- * 少了那条规则这里就只是"属性为真、照样占一行"（见那份 CSS 的注释）。
+ * 判据是 `matchSiteRule` 的首条命中（规则顺序即优先级）：命中 `translate` 或未命中时整行
+ * `hidden = true`，不用空文案占位。范围规则被本页临时切换反向覆盖时，文案里注明这一点。
+ * 文案写进 `.site-rule-text`，不碰「解除」按钮。
+ */
+function renderSiteRuleHint(): void {
+  const rule = currentHost === null ? null : matchSiteRule(settings.siteRules, currentHost);
+  const text = siteRuleHint.querySelector<HTMLElement>('.site-rule-text');
+  if (rule === null || rule.action === 'translate') {
+    siteRuleHint.hidden = true;
+    return;
+  }
+  let message: string;
+  if (rule.action === 'never') {
+    message = '此站已设为「永不翻译」。';
+  } else if (rule.action === 'content-only') {
+    message = pageScope === false
+      ? '此站规则「仅翻正文」（本页已临时切为整页）。'
+      : '此站规则「仅翻正文」。';
+  } else {
+    message = pageScope === true
+      ? '此站规则「翻译整页」（本页已临时切为仅正文）。'
+      : '此站规则「翻译整页」。';
+  }
+  if (text !== null) text.textContent = message;
+  siteRuleHint.hidden = false;
+}
+
+/**
+ * 解析当前主机名，并同步刷新范围下拉与站点规则提示行。
+ *
+ * 只查一次活动标签页（`activeHostname()`）；结果存进 `currentHost` 供纯渲染函数复用。
+ * 任何变了都得重算——调用点：`start()`（初始化）与解除按钮（改完规则）。将来若有第三处会改
+ * `siteRules`，记得同样跟一次（"切标签页"不是调用点：真机上换标签页弹窗就已经关了，
+ * 下次打开是重新初始化）。
  *
  * **拒绝就地处理**（`reportSiteRuleFailure` 那条纪律）：本函数由 `start()` 直接 await，
  * 不在 `runSafely` 的保护里，漏掉这一层就是一次未处理的拒绝——界面上什么都不会发生。
@@ -153,22 +236,38 @@ async function refreshSiteRuleHint(): Promise<void> {
   try {
     host = await activeHostname();
   } catch (raw) {
+    currentHost = null;
     siteRuleHint.hidden = true;
     reportSiteRuleFailure(raw);
     return;
   }
-  siteRuleHint.hidden = !(host !== null && isNeverTranslate(settings.siteRules, host));
+  currentHost = host;
+  renderPageScope();
+  renderSiteRuleHint();
 }
 
 /**
  * 取当前页面的翻译状态；**拿不到就返回 null**，`undefined` 永远不往渲染层传——
  * 内容脚本对不认识的 `TOGGLE_PAGE` 是不响应的（返回 false，端口随即关闭），
  * 而 `translating` 期间它又可能一直不回应。两种情况都不是"页面不可用"。
+ *
+ * `frameId: 0` 是必须的：`all_frames: true` 之后广播会同时到达每个帧，第一个回话的
+ * 可能是某个 `total: 0` 的广告位——弹窗就会把"这页没翻"显示在一个已经翻好的页面上。
+ * 页面级状态只认主帧。
  */
 async function requestPageState(tabId: number, message: { type: string }): Promise<PageState | null> {
-  const state = (await chrome.tabs.sendMessage(tabId, message)) as PageState | undefined;
+  const state = (await chrome.tabs.sendMessage(tabId, message, { frameId: 0 })) as PageState | undefined;
   return state ?? null;
 }
+
+/**
+ * 点主按钮：只发 `TOGGLE_PAGE`（**只投给主帧**），不自己判断方向——状态的唯一真相在
+ * 内容脚本里，弹窗里的 dataset 只用于渲染，不能作为决策依据。
+ *
+ * `frameId: 0` 是这次改动的全部：`all_frames: true` 之后广播会同时到达每个帧，各帧按
+ * 自己的状态决定方向，一次按键就会变成"主帧还原、子帧翻译"。主帧决定完会请后台把同一个
+ * 动作扇出给其余帧（见 `MSG.FANOUT_ACTION`），所以这里只问主帧。
+ */
 
 /**
  * 整块界面的唯一渲染出口。`fallback` 描述「不知道页面状态」时该怎么办，三种语义要分清：
@@ -218,7 +317,7 @@ function renderToggle(state: PageState | null, reason?: string, fallback?: Toggl
   toggleButton.textContent = state.translated ? '显示原文' : '翻译此页';
   statusText.textContent = state.translated
     ? `已翻译 ${state.done} / ${state.total} 段`
-    : '按 Alt+T 也可以快速开关。';
+    : '按 Alt+W 也可以快速开关。';
 }
 
 /**
@@ -278,7 +377,7 @@ function onModelChange(): void {
     // §7 明确要求换完就给这句话——**不管当前页面翻没翻译**。与目标语言/显示模式那两处的
     // "页面已翻译时才说"不同：那两处改的是已经译好的页面怎么显示（没译文时没什么可说），
     // 这里改的是"下一次请求用哪个模型"，页面没翻译时这句话同样是用户要知道的。
-    statusText.textContent = `当前模型已切换为「${chosen}」。换模型后需重新翻译（Alt+T）才会用新模型。`;
+    statusText.textContent = `当前模型已切换为「${chosen}」。换模型后需重新翻译（Alt+W）才会用新模型。`;
   })();
 }
 
@@ -301,7 +400,9 @@ function renderEngineHint(): void {
   // ——两处的**核心句逐字相同**（都由 `NO_ENGINE_PROBLEM` 拼出来）。
   if (engine === null) {
     engineHint.classList.add('warn');
-    engineHint.textContent = `${problem ?? NO_ENGINE_PROBLEM}。点右上角齿轮打开设置页。`;
+    engineHint.textContent = settings.profiles.length && !settings.profiles.some(p => p.id === settings.engineId)
+      ? '请在上方「翻译引擎」中选择已保存的档案。'
+      : `${problem ?? NO_ENGINE_PROBLEM}。点右上角齿轮打开设置页。`;
     return;
   }
   // 判空口径与引擎实现一致：只有空白字符也算**没填**（见 openai-compat 的构造）。
@@ -377,6 +478,9 @@ async function refreshPageState(): Promise<void> {
     // chrome:// 等受限页面上没有内容脚本，属于正常情况。
     pageState = null;
   }
+  // 页面报的覆盖优先于设置：`scopeOverride` 缺失 = 这一页没被切换过（按设置那一档）。
+  pageScope = pageState?.scopeOverride ?? null;
+  renderPageScope();
   renderToggle(pageState);
 }
 
@@ -418,6 +522,10 @@ async function handleToggleClick(): Promise<void> {
     // 的 promise 可能永远不兑现，界面就会一直停在置灰的按钮上。
     const state = await Promise.race([requestPageState(tabId, { type: MSG.TOGGLE_PAGE }), timeout]);
     pageState = state;
+    // 与初始化同一条口径：切换的回执里也带着当页覆盖（`TOGGLE_PAGE` 回的是同一个 PageState）。
+    pageScope = state?.scopeOverride ?? null;
+    renderPageScope();
+    renderSiteRuleHint();
     inFlight = false;
     // 消息回来了但没带状态（内容脚本先卸载、端口半关）与"页面不能翻译"是两回事：
     // 前者该让用户再试一次，不能冒充"此页面不可用"。
@@ -432,7 +540,16 @@ async function handleToggleClick(): Promise<void> {
     // 在飞标记要在渲染**之前**落定：渲染之后没人再碰它，就不会出现
     // "按钮已放开、文案和 disabled 却还是上一次渲染留下的"这种自相矛盾的状态。
     inFlight = false;
-    if (!timedOut) renderToggle(null, `${errorText('无法与页面通信', raw)}。请重新打开弹窗重试。`, 'retryable');
+    /**
+     * 文案要指向**真正有效的那个动作**。
+     *
+     * 这条路径上最常见的失败不是"弹窗坏了"，而是页面上没有活着的接收方：扩展刚重载过
+     * （已打开的标签页里那份内容脚本被孤立了），或页面在扩展装载之前就打开了。
+     * 这两种情况重开弹窗都没用，刷新标签页才有用——所以先说刷新。
+     */
+    if (!timedOut) {
+      renderToggle(null, `${errorText('无法与页面通信', raw)}。请刷新当前页面后重试（扩展更新过、或页面在扩展加载前就已打开时，需要刷新）。`, 'retryable');
+    }
   } finally {
     clearTimeout(timeoutId);
   }
@@ -465,7 +582,7 @@ async function saveSettingsOrReport(
   next: Settings,
   previous: Settings,
   control: HTMLSelectElement,
-  field: 'targetLang' | 'engineId' | 'displayMode',
+  field: 'targetLang' | 'engineId' | 'displayMode' | 'promptPreset',
 ): Promise<void> {
   try {
     await saveSettings(next);
@@ -475,6 +592,7 @@ async function saveSettingsOrReport(
     // 用户看到的是设置自己弹回去；这里如实说，并把下拉回滚到真正生效的那一项。
     settings = previous;
     control.value = previous[field];
+    if (control === engineSelect && control.selectedIndex < 0) control.value = '';
     renderEngineHint();
     statusText.textContent = errorText('设置未能保存', raw);
   }
@@ -489,6 +607,20 @@ function onTargetLangChange(): void {
     if (settings !== next) return;
     if (pageState?.translated) {
       statusText.textContent = '目标语言已更新，重新翻译此页生效。';
+    }
+  });
+}
+
+function onPromptPresetChange(): void {
+  const previous = settings;
+  const next: Settings = {
+    ...settings,
+    promptPreset: promptPresetSelect.value as Settings['promptPreset'],
+  };
+  void saveSettingsOrReport(next, previous, promptPresetSelect, 'promptPreset').then(() => {
+    if (settings !== next) return;
+    if (pageState?.translated) {
+      statusText.textContent = '翻译风格已更新，重新翻译此页生效。';
     }
   });
 }
@@ -543,13 +675,18 @@ function onFeatureToggleChange(
     try {
       const tabId = await activeTabId();
       if (tabId !== null) {
-        const reply = (await chrome.tabs.sendMessage(tabId, {
-          type: MSG.APPLY_SETTINGS,
-          payload: {
-            hoverTranslate: next.hoverTranslate,
-            selectionTranslate: next.selectionTranslate,
+        const reply = (await chrome.tabs.sendMessage(
+          tabId,
+          {
+            type: MSG.APPLY_SETTINGS,
+            payload: {
+              hoverTranslate: next.hoverTranslate,
+              selectionTranslate: next.selectionTranslate,
+            },
           },
-        })) as { ok?: unknown } | undefined;
+          // 悬停/划词的手势监听只在主帧挂（见内容脚本的 `IS_SUBFRAME`），这里也只问主帧。
+          { frameId: 0 },
+        )) as { ok?: unknown } | undefined;
         applied = reply?.ok === true;
       }
     } catch {
@@ -559,6 +696,60 @@ function onFeatureToggleChange(
       ? `${label}已更新，当前页面即时生效。`
       : `${label}已保存；当前页面没能即时确认，重新加载页面后生效。`;
   })();
+}
+
+/**
+ * 切「本页范围」：**只通知当前这一页**，不写设置、不写站点规则。
+ *
+ * 与 `onFeatureToggleChange`（悬停/划词开关）形状相同——都是"改当前页面、要确认回执"——
+ * 但这一条**没有落盘那一半**：我们要的正是"刷新就回到设置那一档"的一次性切换。
+ *
+ * 两句话的分工（回执里的 `translated` 决定说哪一句）：
+ * - 页面**已经翻好了**：采集在那一轮就做完了，改范围变不出新的段落，所以必须说
+ *   "重新翻译此页生效"——否则用户切完看页面纹丝不动，只会以为这个功能坏了；
+ * - 页面**还没翻**：下一次翻译就用新范围。
+ */
+async function onPageScopeChange(): Promise<void> {
+  const next = pageScopeSelect.value === 'content';
+  try {
+    const tabId = await activeTabId();
+    if (tabId === null) {
+      renderPageScope();
+      statusText.textContent = '当前窗口没有可翻译的标签页。';
+      return;
+    }
+    let reply: SetPageScopeResponse | undefined;
+    try {
+      reply = (await chrome.tabs.sendMessage(
+        tabId,
+        {
+          type: MSG.SET_PAGE_SCOPE,
+          payload: { mainContentOnly: next },
+        },
+        // 当页范围是主帧的概念：子帧恒按整页采集（见内容脚本 `IS_SUBFRAME` 那一段）。
+        { frameId: 0 },
+      )) as SetPageScopeResponse | undefined;
+    } catch {
+      // 没有内容脚本的页面、或不认识这条消息的旧内容脚本（热更新中间态）：与"没确认"同档。
+      reply = undefined;
+    }
+    if (reply?.ok !== true) {
+      renderPageScope();
+      statusText.textContent = '当前页面没能确认这次切换（重新加载页面后再试）。';
+      return;
+    }
+    pageScope = reply.mainContentOnly;
+    renderPageScope();
+    renderSiteRuleHint();
+    const label = next ? '仅正文' : '整页';
+    statusText.textContent = reply.translated
+      ? `本页已切换为「${label}」，重新翻译此页生效。`
+      : `本页已切换为「${label}」，下一次翻译生效。`;
+  } catch (raw) {
+    // 读标签页失败（不是"切换没被确认"）：同样把下拉拨回真正会生效的那一档，并说出原因。
+    renderPageScope();
+    statusText.textContent = errorText('切换失败', raw);
+  }
 }
 
 function onEngineChange(): void {
@@ -585,7 +776,11 @@ function init(): void {
     runSafely('操作失败', handleToggleClick);
   });
   targetLangSelect.addEventListener('change', onTargetLangChange);
+  promptPresetSelect.addEventListener('change', onPromptPresetChange);
   displayModeSelect.addEventListener('change', onDisplayModeChange);
+  pageScopeSelect.addEventListener('change', () => {
+    void onPageScopeChange();
+  });
   hoverCheckbox.addEventListener('change', () =>
     onFeatureToggleChange(hoverCheckbox, 'hoverTranslate', '悬停翻译'),
   );
@@ -597,9 +792,9 @@ function init(): void {
   optionsButton.addEventListener('click', () => chrome.runtime.openOptionsPage());
 
   // 站点规则的「解除」：**必须**在这第一个 await 之前挂好（同上）。解除按钮只在命中
-  // 「永不翻译」时才可见，而可见性本身是初始化那次异步判定给的——即使如此也不把监听器
-  // 挪进那个异步链里：监听器一旦变成"有条件注册"，就多出一条"界面看着正常、点了没反应"
-  // 的失败路径，而这里多挂一个监听器的成本是零。
+  // 站点规则（永不翻译 / 仅翻正文 / 翻译整页）时才可见，而可见性本身是初始化那次异步判定给的
+  // ——即使如此也不把监听器挪进那个异步链里：监听器一旦变成"有条件注册"，就多出一条
+  // "界面看着正常、点了没反应"的失败路径，而这里多挂一个监听器的成本是零。
   siteRuleUnblock.addEventListener('click', () => {
     void (async () => {
       let host: string | null;
@@ -636,7 +831,9 @@ function init(): void {
       // 成功了（规则已经从存储里消失），"已解除"才是那一刻的**事实**，提示行也不该再亮着。
       // 顺序仍然是"先 await 再写"：中途一旦有别的渲染插进来，失败句也不能被"已解除"顶掉。
       await refreshSiteRuleHint();
-      statusText.textContent = '已解除，点「翻译此页」开始';
+      statusText.textContent = rule.action === 'never'
+        ? '已解除，点「翻译此页」开始'
+        : `已解除站点范围规则，${pageState?.translated ? '重新翻译此页生效' : '下一次翻译按默认范围生效'}。`;
     })();
   });
 

@@ -31,6 +31,7 @@
     "icons": "node scripts/make-icons.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
+    "perf:collect": "node scripts/perf/collect.mjs",
     "dev:main": "vite build --watch",
     "dev:content": "vite build --config vite.content.config.ts --watch"
   },

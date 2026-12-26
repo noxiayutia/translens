@@ -9,7 +9,7 @@
  * 落点"指错成了一个同构节点"因此是假通过；要钉身份只能显式比。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { collectSegments, isBlockDisplay, pageHasKana } from '../../src/content/extractor';
+import { collectSegments, collectSegmentsWithin, isBlockDisplay, pageHasKana } from '../../src/content/extractor';
 
 function mount(html: string): HTMLElement {
   document.body.innerHTML = html;
@@ -291,7 +291,7 @@ describe('collectSegments', () => {
     expect(segments.map((s) => s.text)).toEqual(['Real english sentence']);
   });
 
-  it('其余 SKIP 项一个不少：pre / code / input / select / textarea / svg 内 text 都不被采集', () => {
+  it('其余 SKIP 项一个不少：pre / input / select / textarea / svg 内 text 都不被采集（行内 code 改走占位符，见 T1）', () => {
     const root = mount(
       '<pre>const answer = compute;</pre>' +
         '<p>Inline <code>npm run build</code> command</p>' +
@@ -300,9 +300,13 @@ describe('collectSegments', () => {
         '<div><svg viewBox="0 0 9 9"><text>Label inside svg</text></svg></div>' +
         '<p>Genuine paragraph text</p>',
     );
-    // 段落里环绕 code 的正文照常成段，但被跳过标签的内容一个字都不进文本。
+    // T1 之前这里是 `Inline command`：行内 `<code>` 整块不进段文本，而节点又留在页面上可见，
+    // 于是译文之后挂着那个标识符（顺序错乱）。现在它以占位符进段文本，由渲染端就地还原
+    // ——**段文本的形状变了，这才是这次要改的事**（逐条比对见
+    // `tests/content/extractor-inline-token.test.ts`，开关关闭的 parity 见 flag-parity 那份）。
+    // 其余 SKIP 项一个字都不进文本，与 T1 之前逐字相同。
     expect(collectSegments(root, { targetLang: 'zh-Hans' }).map((s) => s.text)).toEqual([
-      'Inline command',
+      'Inline {{1}} command',
       'Genuine paragraph text',
     ]);
   });
@@ -670,7 +674,7 @@ describe('抽出文本的不变量', () => {
     segments.forEach((segment, index) => {
       expect(segment.element).toBe(blocks[index]);
       expect(segment.anchor.kind).toBe('auto');
-      expect(segment.text).toBe(refTextOf(blocks[index]));
+      expect(segment.text.replace(/\{\{\d+\}\}/g, '')).toBe(refTextOf(blocks[index]));
     });
   });
 
@@ -752,5 +756,140 @@ describe('整段是结构记号时不采集', () => {
     expect(collect('<h2>grid-area</h2><p>Names a grid area inside the template.</p>')).toEqual([
       'Names a grid area inside the template.',
     ]);
+  });
+});
+
+/**
+ * T4：`ExtractorOptions.scope` —— **只换根，不改任何判据**。
+ *
+ * 这组的判据形态是"逐条相同或为子集"：缩窄根之后，采到的**每一条**必须与全量里那一条
+ * 逐字相同（判据一个都没变），而且不许冒出全量之外的任何东西（换了根不该多采出一段）。
+ * 它守的正是验收 8 要的那句话：同一个页面，全量与缩窄 root 的输出逐条相同或为子集。
+ */
+/**
+ * T4：`ExtractorOptions.scope` —— **只换根，不改任何判据**。
+ *
+ * 这组的判据形态是"逐条相同或为子集"：缩窄根之后，采到的**每一条**必须与全量里那一条
+ * 逐字相同（判据一个都没变），而且不许冒出全量之外的任何东西（换了根不该多采出一段）。
+ * 它守的正是验收 8 要的那句话：同一个页面，全量与缩窄 root 的输出逐条相同或为子集。
+ *
+ * ⚠ **每个用例里每次采集都要重新 mount 一次**：`collectSegments` 会给成段元素打
+ * `data-jy-translated`（采集端的既有副作用），同一棵树上采第二次得到的是 0 段
+ * ——想比较"全量"与"缩窄"，两边必须各自在一棵干净的树上采。
+ */
+describe('collectSegments 的 scope（T4：只换根，不改判据）', () => {
+  const OPTIONS = { targetLang: 'zh-Hans', pageHasKana: false, inlineTokenEnabled: true };
+
+  /** 重新挂一次页面再采：见上面的副作用说明（同一棵树上第二次采是 0 段）。 */
+  function texts(page: string, options: Parameters<typeof collectSegments>[1] = OPTIONS, root?: ParentNode): string[] {
+    mount(page);
+    return collectSegments(root ?? document.body, options).map((segment) => segment.text);
+  }
+
+  /**
+   * 挂页面 → 取 scope 节点 → 采：**顺序要紧**。
+   *
+   * 写成 `texts(page, { scope: el('#post') })` 时，`el()` 在 `mount()` 之前就求值了
+   * （实参先于函数体），拿到的是**上一棵树**上的那个节点——`isConnected` 为 false，
+   * `narrowRoot` 于是退回整页，用例就变成了在测"脱离文档 ⇒ 退回"那条边界（实测：
+   * 把顺序写反，这条收到的是全量 5 段而不是 2 段）。
+   */
+  function scopedTexts(page: string, scopeSelector: string): string[] {
+    mount(page);
+    return collectSegments(document.body, { ...OPTIONS, scope: el(scopeSelector) }).map((segment) => segment.text);
+  }
+
+  function el(selector: string): HTMLElement {
+    const found = document.querySelector(selector);
+    if (!(found instanceof HTMLElement)) throw new Error(`夹具里没有 ${selector}`);
+    return found;
+  }
+
+  /** 导航里两个链接是一段（nav 的行内子元素不分段），正文两条，页脚一条。 */
+  const PAGE = [
+    '<nav><a href="/a">Home page</a><a href="/b">Docs index</a></nav>',
+    '<div id="post"><p>First paragraph of the article.</p><p>Second paragraph of the article.</p></div>',
+    '<footer><p>Footer note goes here</p></footer>',
+  ].join('');
+
+  const ALL_TEXTS = [
+    '{{1}}Home page{{2}} {{3}}Docs index{{4}}',
+    'First paragraph of the article.',
+    'Second paragraph of the article.',
+    'Footer note goes here',
+  ];
+
+  it('传 undefined 与不传：输出逐字相同（T4 之前的行为一点没动）', () => {
+    expect(texts(PAGE, { ...OPTIONS, scope: undefined })).toEqual(texts(PAGE));
+  });
+
+  it('缩窄到正文容器：输出是全量的子集，每条逐字相同', () => {
+    const all = texts(PAGE);
+    const scoped = scopedTexts(PAGE, '#post');
+
+    expect(all).toEqual(ALL_TEXTS);
+    expect(scoped).toEqual(['First paragraph of the article.', 'Second paragraph of the article.']);
+    // 子集这条是"换了根不该多采"：缩窄后的每一条都必须在全量里找得到、且字面相同。
+    for (const text of scoped) expect(all).toContain(text);
+  });
+
+  it('判据一个都没变：容器里的 code / 噪声段 / 隐藏段，缩窄后照样被跳过', () => {
+    const page = [
+      '<div id="post">',
+      '  <p>Hello world</p>',
+      '  <pre><code>const a = 1;</code></pre>',
+      '  <p>x</p>',
+      '  <p style="display:none">Hidden text here</p>',
+      '</div>',
+      '<p>Outside paragraph</p>',
+    ].join('');
+
+    const all = texts(page);
+    const scoped = scopedTexts(page, '#post');
+
+    // 全量 = 容器里那条合格段落 + 容器外那条；缩窄后只剩前者——
+    // 跳过标签（pre/code）、噪声闸（"x"）、隐藏判定一个都没因为换根而松动。
+    expect(all).toEqual(['Hello world', 'Outside paragraph']);
+    expect(scoped).toEqual(['Hello world']);
+  });
+
+  it('scope 不在 root 里 ⇒ 退回 root（多翻一点是可接受的失败方向）', () => {
+    mount(PAGE);
+    const post = el('#post');
+
+    // root 是 #post、scope 是 body（body 不在 #post 里）：按 root 退回，而不是采出 0 段。
+    expect(collectSegments(post, { ...OPTIONS, scope: document.body }).map((segment) => segment.text)).toEqual([
+      'First paragraph of the article.',
+      'Second paragraph of the article.',
+    ]);
+  });
+
+  it('scope 已脱离文档 ⇒ 退回 root（不在游离子树里建无处可挂的段落）', () => {
+    const detached = document.createElement('div');
+    detached.innerHTML = '<p>Ghost paragraph</p>';
+
+    const segments = texts(PAGE, { ...OPTIONS, scope: detached });
+
+    expect(segments).toEqual(ALL_TEXTS);
+    expect(segments).not.toContain('Ghost paragraph');
+  });
+
+  it('scope 是叶子元素 ⇒ 0 段（语义是"扫 root 的孩子"，不是"连自身一起采"）', () => {
+    mount('<p id="leaf">Only text inside</p><p>Sibling paragraph</p>');
+    const leaf = el('#leaf');
+
+    expect(collectSegments(document.body, { ...OPTIONS, scope: leaf }).map((segment) => segment.text)).toEqual([]);
+    // 要"连自身一起采"走的是 collectSegmentsWithin——同一条判据，另一种根语义。
+    expect(collectSegmentsWithin(leaf, OPTIONS).map((segment) => segment.text)).toEqual(['Only text inside']);
+  });
+
+  it('collectSegmentsWithin 的同一份判据：scope 不在这棵子树里就沿用 element', () => {
+    mount(PAGE);
+
+    const within = collectSegmentsWithin(el('#post'), { ...OPTIONS, scope: el('footer') }).map(
+      (segment) => segment.text,
+    );
+
+    expect(within).toEqual(['First paragraph of the article.', 'Second paragraph of the article.']);
   });
 });

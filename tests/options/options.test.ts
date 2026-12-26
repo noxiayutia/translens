@@ -20,6 +20,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LANGUAGES } from '../../src/core/lang';
+import { MSG } from '../../src/shared/messages';
 import { CURRENT_VERSION, DISPLAY_MODES, NO_ENGINE_PROBLEM, PROVIDER_PRESETS, SETTINGS_KEY } from '../../src/shared/settings';
 import {
   CUSTOM_BASE_URL,
@@ -35,6 +36,7 @@ import {
   fieldOf,
   jsonResponse,
   loadOptions,
+  mountServiceWorker,
   pick,
   profileRows,
   profileSeed,
@@ -262,6 +264,22 @@ describe('设置页：初始化与列表渲染', () => {
 });
 
 describe('设置页：档案增删改（全部直读存储验证）', () => {
+  it('首次保存完整档案时自动启用', async () => {
+    await seedSettings({ engineId: '', profiles: [] });
+    await loadOptions();
+    pick<HTMLButtonElement>('add-profile').click();
+    const editor = editorOf('__new__');
+    fieldOf(editor, '.profile-label').value = 'My API';
+    fieldOf(editor, '.profile-base-url').value = CUSTOM_BASE_URL;
+    setModel(editor, 'test-model');
+    fieldOf(editor, '.profile-api-key').value = 'test-key';
+    actionButton(editor, 'save-profile').click();
+    await waitFor(async () => (await storedProfiles()).length === 1);
+    const [saved] = await storedProfiles();
+    expect((await storedSettings()).engineId).toBe(saved.id);
+    expect(rowOf(String(saved.id)).textContent).toContain('使用中');
+  });
+
   it('新增档案：落盘的字段一字不差，id 稳定且不拿 label 当 id；不偷改 engineId', async () => {
     // 夹具里**真有一个档案**，`engineId` 指向它：这样"保存档案不碰选择"这句才有判别力
     // ——播种 `''` 再断言 `''`，一个"把 engineId 重置成空"的 bug 照样能过。
@@ -592,7 +610,7 @@ describe('设置页：档案增删改（全部直读存储验证）', () => {
     expect(engineStatus().textContent).toContain(NO_ENGINE_PROBLEM);
     expect(profileRows()).toEqual([]);
     // 顶部说明也跟着走了（`renderEngineHint` 的 `engine === null` 那一支）。
-    expect(pick<HTMLElement>('engine-hint').textContent).toBe(NO_ENGINE_PROBLEM);
+    expect(pick<HTMLElement>('engine-hint').textContent).toContain('添加服务商档案');
   });
 
   it('删除当前档案时跳过没有当前模型的档案：回落到剩下的第一个**可用**档案', async () => {
@@ -618,7 +636,7 @@ describe('设置页：档案增删改（全部直读存储验证）', () => {
     await seedSettings({ engineId: '', profiles: [] });
     await loadOptions();
 
-    expect(pick<HTMLElement>('engine-hint').textContent).toBe(NO_ENGINE_PROBLEM);
+    expect(pick<HTMLElement>('engine-hint').textContent).toContain('添加服务商档案');
     expect(profileRows()).toHaveLength(0);
     // "整行消失"必须有**显式**守卫：不写这一条，谁把 `buildFreeEngineRow` 加回来都不会红。
     expect(pick<HTMLElement>('profiles').querySelector('[data-engine-free]')).toBeNull();
@@ -744,6 +762,7 @@ describe('设置页：测试连接（按档案，测的是正在编辑的那一�
       targetLang: 'zh-Hans',
     });
     await loadOptions();
+    await mountServiceWorker();
 
     const editor = expand('p-a');
     setModel(editor, 'new-model');
@@ -772,6 +791,7 @@ describe('设置页：测试连接（按档案，测的是正在编辑的那一�
     chromeStub.permissions.approveRequests = false;
     await seedSettings({ profiles: [profileSeed({ apiKey: 'sk-x' })], engineId: 'p-a' });
     await loadOptions();
+    await mountServiceWorker();
 
     const editor = expand('p-a');
     actionButton(editor, 'test-profile').click();
@@ -787,6 +807,7 @@ describe('设置页：测试连接（按档案，测的是正在编辑的那一�
     chromeStub.permissions.grantedOrigins.add(CUSTOM_ORIGIN_PATTERN);
     await seedSettings({ profiles: [profileSeed({ apiKey: 'sk-bad', label: '硅基流动' })], engineId: 'p-a' });
     await loadOptions();
+    await mountServiceWorker();
 
     const editor = expand('p-a');
     actionButton(editor, 'test-profile').click();
@@ -798,9 +819,74 @@ describe('设置页：测试连接（按档案，测的是正在编辑的那一�
     expect(engineStatus().textContent).toContain('API Key 无效或权限不足');
     // 进行中的提示也要带档案名字：多个档案同开同测时不能只知道"某个档案在测"。
   });
+
+  it('测试连接通过 TEST_CONNECTION 消息交给后台执行，且消息是在宿主权限申请之后才发出的', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(chatResponse('<<<1>>>\n你好'));
+    vi.stubGlobal('fetch', fetchMock);
+    await seedSettings({ engineId: 'p-a', profiles: [profileSeed({ apiKey: 'sk-a' })] });
+    await loadOptions();
+    await mountServiceWorker();
+
+    const timeline: string[] = [];
+    const originalRequest = chromeStub.permissions.request;
+    chromeStub.permissions.request = async (asked) => {
+      timeline.push('permission');
+      return originalRequest.call(chromeStub.permissions, asked);
+    };
+    const originalSendMessage = chromeStub.runtime.sendMessage;
+    chromeStub.runtime.sendMessage = async (message) => {
+      timeline.push('message');
+      return originalSendMessage.call(chromeStub.runtime, message);
+    };
+
+    const editor = expand('p-a');
+    actionButton(editor, 'test-profile').click();
+    await waitFor(() => (engineStatus().textContent ?? '').includes('连接成功'));
+
+    expect(timeline).toEqual(['permission', 'message']);
+    expect(chromeStub.permissions.requests).toEqual([[CUSTOM_ORIGIN_PATTERN]]);
+    expect(chromeStub.runtime.sentMessages).toEqual([
+      {
+        type: MSG.TEST_CONNECTION,
+        payload: {
+          profileId: 'p-a',
+          kind: 'openai-compat',
+          baseUrl: CUSTOM_BASE_URL,
+          model: 'deepseek-chat',
+          targetLang: 'zh-Hans',
+        },
+      },
+    ]);
+  });
 });
 
 describe('设置页：语言与显示（change 即存，没有保存按钮）', () => {
+  it('本地预览随显示模式、源语言和目标语言切换', async () => {
+    await seedSettings({ sourceLang: 'auto', targetLang: 'en', displayMode: 'translated-only' });
+    await loadOptions();
+    const source = pick<HTMLElement>('sample-source');
+    const target = pick<HTMLElement>('sample-target');
+    expect(source.hidden).toBe(true);
+    expect(target.lang).toBe('en');
+    const mode = pick<HTMLSelectElement>('display-mode');
+    mode.value = 'bilingual';
+    mode.dispatchEvent(bubble('change'));
+    expect(source.hidden).toBe(false);
+    expect(source.lang).toBe('zh-Hans');
+    const from = pick<HTMLSelectElement>('source-lang');
+    from.value = 'ja';
+    from.dispatchEvent(bubble('change'));
+    expect(source.lang).toBe('ja');
+    const to = pick<HTMLSelectElement>('target-lang');
+    for (const { code } of LANGUAGES) {
+      to.value = code;
+      to.dispatchEvent(bubble('change'));
+      expect(target.lang).toBe(code);
+      expect(target.textContent).toBeTruthy();
+    }
+    await waitFor(async () => (await storedSettings()).targetLang === to.value);
+  });
+
   it('改这两个下拉即落盘：连改两次不会互相覆盖，档案、Key 与 engineId 一律原样', async () => {
     await seedSettings({
       engineId: 'p-a',

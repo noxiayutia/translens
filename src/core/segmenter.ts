@@ -2,6 +2,16 @@ export interface TextSegment {
   id: string;
   text: string;
   order: number;
+  /**
+   * 行内 token 指纹（T1）：段文本里的 `{{n}}` 分别对应哪个词。
+   *
+   * **它必须跟着段落一起走**：本层有"页内文本去重"（`index.ts` 的 `membersByText`），
+   * 而带占位符之后**字面相同的段文本不再等价**——`Call {{1}} once` 在 `useEffect` 与
+   * `useLayoutEffect` 两段上逐字相同，按文本归并会把两段并成一个请求，第二段拿到
+   * 第一段的译文（与"缓存键漏 token"是同一类静默错译，只是发生在更早的一层）。
+   * 这里只当它是个不透明字符串：本层不认识 token，只负责把它原样带回。
+   */
+  tokenSignature?: string;
 }
 
 export interface BatchOptions {
@@ -63,8 +73,24 @@ function sentenceBoundary(): RegExp {
 }
 
 /**
+ * 切点是不是把一个码点劈成了两半（UTF-16 代理对）。
+ *
+ * 为什么要在意：`slice` 按**码元**数切，而 emoji、扩展 B 区汉字、部分数学符号都是两个
+ * 码元。切在中间时前半片以孤立高位代理结尾、后半片以孤立低位代理开头——两片各自都不是
+ * 合法字符串。`joinPieces` 对非 CJK 目标是**用空格拼**的，于是那对代理再也拼不回去，
+ * 送出去的是一段乱码（JSON 里是两个 `\ud83d` 转义），译回来的句子中间多一块豆腐。
+ */
+function splitsSurrogatePair(text: string, at: number): boolean {
+  if (at <= 0 || at >= text.length) return false;
+  const before = text.charCodeAt(at - 1);
+  const after = text.charCodeAt(at);
+  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+}
+
+/**
  * 把超长文本按句子边界切成不超过 maxLen 的片段。
- * 单句本身超过 maxLen 时硬切，保证输出片段一定不超限。
+ * 单句本身超过 maxLen 时硬切，保证输出片段一定不超限——**唯一的例外是切点落在代理对中间**：
+ * 那时宁可少切一个码元（maxLen 退化成 1 时反过来多带一个），也不把一个字符劈成两半。
  * maxLen 必须是不小于 1 的有限数，否则窗口无法推进（死循环 + 无限切片）。
  */
 export function splitBySentence(text: string, maxLen: number): string[] {
@@ -83,6 +109,10 @@ export function splitBySentence(text: string, maxLen: number): string[] {
       match = boundary.exec(chunk);
     }
     if (cut <= 0) cut = maxLen;
+    // 句子边界永远是标点（BMP 单码元），所以只有硬切那条路会切进代理对。
+    // `cut > 1` 时退一个码元；`cut === 1` 时退到 0 会让窗口无法推进（死循环），
+    // 只能反过来把这一个完整字符带走——那是 maxLen=1 的退化情形，生产路径取不到（下限 200）。
+    if (splitsSurrogatePair(rest, cut)) cut = cut > 1 ? cut - 1 : 2;
     pieces.push(rest.slice(0, cut));
     rest = rest.slice(cut);
   }

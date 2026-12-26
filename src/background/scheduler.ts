@@ -1,12 +1,15 @@
 import { buildCacheKey, hashString } from '../core/hash';
+import type { PromptPreset } from '../core/prompt-presets';
 import { joinPieces, splitBySentence } from '../core/segmenter';
 import {
+  checkCancelled,
   EngineError,
   RETRYABLE_CODES,
   toEngineError,
   type EngineConfig,
   type Term,
   type Translator,
+  type TranslateRequest,
 } from '../engines/types';
 import type { TranslateItem, TranslateItemResult } from '../shared/messages';
 
@@ -27,6 +30,13 @@ export interface BatchDeps {
   targetLang: string;
   glossary?: Term[];
   systemPrompt?: string;
+  /** 翻译风格预设（可选；缺省按 `default` 处理）。 */
+  promptPreset?: PromptPreset;
+  /**
+   * 当前页面标题（仅用于提示词语境消歧）。
+   * **刻意不进缓存键**：页面标题变化不应让同一页面的旧译文失效。
+   */
+  pageTitle?: string;
   cache: CacheLike;
   /**
    * 外部取消信号。调度器自己不设超时（超时归 content script，见 `callEngine`），
@@ -43,6 +53,45 @@ export interface BatchDeps {
    * 可选——不传时行为与之前逐字相同。
    */
   onAttempt?: (attempt: number) => void;
+  onCacheHits?: (hits: TranslateItemResult[]) => void;
+}
+
+/** 组装缓存 key 所需的全部上下文；批量与流式共用同一套，避免两条路径算出不同的 key。 */
+export interface CacheKeyDeps {
+  engine: Pick<Translator, 'id'>;
+  engineConfig: EngineConfig;
+  sourceLang: string;
+  targetLang: string;
+  glossary?: Term[];
+  systemPrompt?: string;
+  promptPreset?: PromptPreset;
+}
+
+/**
+ * 缓存 key 工厂：`translateBatch` 与 `translateStream` 都从这里取 key。
+ * 返回的闭包固定引擎/语言/术语表/提示词指纹，只差文本与 token 指纹。
+ */
+export function createCacheKeyFactory(
+  deps: CacheKeyDeps,
+): (text: string, tokenSignature?: string, context?: string) => string {
+  const glossaryHash = hashString(JSON.stringify(deps.glossary ?? []));
+  const promptHash = hashString(deps.systemPrompt ?? '');
+  const configHash = hashString(
+    JSON.stringify({ baseUrl: deps.engineConfig.baseUrl ?? '', model: deps.engineConfig.model ?? '' }),
+  );
+  return (text, tokenSignature = '', context?: string) =>
+    buildCacheKey({
+      engineId: deps.engine.id,
+      configHash,
+      sourceLang: deps.sourceLang,
+      targetLang: deps.targetLang,
+      glossaryHash,
+      promptHash,
+      tokenSignature,
+      ...(context === undefined || context === '' ? {} : { context }),
+      promptPreset: deps.promptPreset,
+      text,
+    });
 }
 
 /** 退避预算（规格 §8）：网络错误 / 超时退避 500ms → 1500ms 两次。 */
@@ -66,16 +115,26 @@ export const BACKOFF_TABLES = {
 /** 二次切分的阈值下限：切点只允许落在句子边界，见 `splitBySentence`。 */
 const SPLIT_MIN_LEN = 200;
 
-const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+async function backoffSleep(ms: number, { signal, sleep }: BatchDeps): Promise<void> {
+  checkCancelled(signal);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancel: () => void;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      cancel = () => reject(new EngineError('ABORTED', '请求已取消'));
+      signal?.addEventListener('abort', cancel, { once: true });
+      if (sleep) void sleep(ms).then(resolve, reject);
+      else timer = setTimeout(resolve, ms);
+    });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel!);
+  }
+}
 
-async function callEngine(texts: string[], deps: BatchDeps): Promise<string[]> {
-  // signal 是 TranslateRequest 的必填字段，唯一的适配器真的用了它（fetch 的 signal、
-  // 以及拿到响应后再查一次 aborted）。外部取消经 deps.signal 注入；调度器自身不设超时：
-  // 设计规格把超时归给 content script（§8「content script 侧对请求加超时」），
-  // 那个超时由 WU7 落地。这里给一个假超时反而会掐掉合法的大批次。
-  const controller = new AbortController();
-  if (deps.signal?.aborted) controller.abort();
-  else deps.signal?.addEventListener('abort', () => controller.abort(), { once: true });
+async function callEngine(texts: string[], deps: BatchDeps, context?: string): Promise<string[]> {
+  checkCancelled(deps.signal);
+  const signal = deps.signal ?? new AbortController().signal;
   const translations = await deps.engine.translate(
     {
       texts,
@@ -83,10 +142,15 @@ async function callEngine(texts: string[], deps: BatchDeps): Promise<string[]> {
       to: deps.targetLang,
       glossary: deps.glossary,
       systemPrompt: deps.systemPrompt,
-      signal: controller.signal,
+      signal,
+      // 上下文只属于单段消歧请求；多段编号协议与整页批次一律不带。
+      ...(context === undefined || texts.length !== 1 ? {} : { context }),
+      ...(deps.promptPreset === undefined ? {} : { promptPreset: deps.promptPreset }),
+      ...(deps.pageTitle === undefined ? {} : { pageTitle: deps.pageTitle }),
     },
     deps.engineConfig,
   );
+  checkCancelled(deps.signal);
   if (!Array.isArray(translations) || translations.length !== texts.length) {
     throw new EngineError('BAD_RESPONSE', '引擎返回的条目数与请求不一致');
   }
@@ -113,27 +177,25 @@ async function callEngine(texts: string[], deps: BatchDeps): Promise<string[]> {
  * 判据只有 `RETRYABLE_CODES` 一份（`engines/types`），调度器不再自带一套集合——
  * 两处各写一份时「`TOO_LONG` 算不算可重试」会随改动漂移。
  */
-async function callEngineWithRetry(texts: string[], deps: BatchDeps): Promise<string[]> {
-  const sleep = deps.sleep ?? defaultSleep;
-  let last: EngineError | undefined;
-  let backoff = BACKOFF_DEFAULT_MS;
-
+async function withRetry<T>(deps: BatchDeps, run: () => Promise<T>, canRetry = () => true): Promise<T> {
   for (let attempt = 0; ; attempt += 1) {
     try {
+      checkCancelled(deps.signal);
       deps.onAttempt?.(attempt + 1);
-      return await callEngine(texts, deps);
+      return await run();
     } catch (raw) {
       const error = toEngineError(raw);
-      last = error;
-
-      if (!RETRYABLE_CODES.has(error.code)) throw error;
-
-      // 退避表跟着**这一次**的错误码走：一次批次里先抖动后限流，剩下的等待按限流那套算。
-      backoff = error.code === 'RATE_LIMIT' ? BACKOFF_RATE_LIMIT_MS : BACKOFF_DEFAULT_MS;
-      if (attempt >= backoff.length) throw last;
-      await sleep(backoff[attempt]);
+      checkCancelled(deps.signal, error);
+      if (!canRetry() || !RETRYABLE_CODES.has(error.code)) throw error;
+      const backoff = error.code === 'RATE_LIMIT' ? BACKOFF_RATE_LIMIT_MS : BACKOFF_DEFAULT_MS;
+      if (attempt >= backoff.length) throw error;
+      await backoffSleep(backoff[attempt], deps);
     }
   }
+}
+
+function callEngineWithRetry(texts: string[], deps: BatchDeps, context?: string): Promise<string[]> {
+  return withRetry(deps, () => callEngine(texts, deps, context));
 }
 
 /**
@@ -154,6 +216,7 @@ async function translateSplit(
       const translated = await callEngineWithRetry(pieces, deps);
       out.push(joinPieces(translated, deps.targetLang));
     } catch (raw) {
+      checkCancelled(deps.signal, raw);
       out.push(toEngineError(raw));
     }
   }
@@ -176,6 +239,7 @@ async function translateOneByOne(
       const single = await callEngineWithRetry([text], deps);
       out.push(single[0]);
     } catch (raw) {
+      checkCancelled(deps.signal, raw);
       out.push(toEngineError(raw));
     }
   }
@@ -186,9 +250,10 @@ async function translateOneByOne(
 async function translateWithFallback(
   texts: string[],
   deps: BatchDeps,
+  context?: string,
 ): Promise<Array<string | EngineError>> {
   try {
-    return await callEngineWithRetry(texts, deps);
+    return await callEngineWithRetry(texts, deps, context);
   } catch (raw) {
     const error = toEngineError(raw);
 
@@ -198,6 +263,90 @@ async function translateWithFallback(
 
     throw error;
   }
+}
+
+async function streamWithRetry(
+  text: string,
+  deps: BatchDeps,
+  streaming: NonNullable<Translator['translateStream']>,
+  onDelta: (delta: string) => void,
+  context?: string,
+): Promise<string> {
+  const signal = deps.signal ?? new AbortController().signal;
+  const request: TranslateRequest = {
+    texts: [text], from: deps.sourceLang, to: deps.targetLang,
+    glossary: deps.glossary, systemPrompt: deps.systemPrompt, signal,
+    ...(context === undefined || context === '' ? {} : { context }),
+    ...(deps.promptPreset === undefined ? {} : { promptPreset: deps.promptPreset }),
+    ...(deps.pageTitle === undefined ? {} : { pageTitle: deps.pageTitle }),
+  };
+  let hasOutput = false;
+  return withRetry(deps, async () => {
+    checkCancelled(signal);
+    let live = true;
+    let abort!: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      abort = () => reject(new EngineError('ABORTED', '请求已取消'));
+      signal.addEventListener('abort', abort, { once: true });
+    });
+    try {
+      const result = streaming.call(deps.engine, request, deps.engineConfig, delta => {
+        if (!live || signal.aborted || !delta) return;
+        hasOutput = true;
+        onDelta(delta);
+      });
+      return await Promise.race([result, cancelled]);
+    } finally {
+      live = false;
+      signal.removeEventListener('abort', abort);
+    }
+  }, () => !hasOutput);
+}
+
+/**
+ * 单段流式翻译：与批量共用缓存 key 工厂；命中直接返回完整译文（不触发引擎/增量）。
+ * 失败/取消时**不写缓存**（绝不落半成品）；只有拿到完整结果并确认未取消后才写入一次。
+ * 引擎没有 `translateStream` 能力时退回普通 `translate`（同样走既有重试/切分降级）。
+ */
+export async function translateStream(
+  text: string,
+  deps: BatchDeps,
+  onDelta: (delta: string) => void = () => {},
+  context?: string,
+): Promise<string> {
+  checkCancelled(deps.signal);
+  if (text.trim() === '') return text;
+
+  const key = createCacheKeyFactory(deps)(text, '', context);
+  let cached: Map<string, string>;
+  try {
+    cached = await deps.cache.getMany([key]);
+  } catch {
+    cached = new Map();
+  }
+  checkCancelled(deps.signal);
+  const hit = cached.get(key);
+  if (hit !== undefined) return hit;
+
+  const streaming = deps.engine.translateStream;
+  let final: string;
+  if (typeof streaming === 'function') {
+    final = await streamWithRetry(text, deps, streaming, onDelta, context);
+  } else {
+    const translations = await translateWithFallback([text], deps, context);
+    const translation = translations[0];
+    if (translation instanceof EngineError) throw translation;
+    final = translation;
+  }
+
+  checkCancelled(deps.signal);
+  if (!final?.trim()) throw new EngineError('BAD_RESPONSE', '未收到完整译文');
+  try {
+    await deps.cache.putMany(new Map([[key, final]]));
+  } catch {
+    // 写缓存失败只意味着这次没缓存上，结果本身仍有效（与 translateBatch 同口径）。
+  }
+  return final;
 }
 
 /**
@@ -210,24 +359,9 @@ export async function translateBatch(items: TranslateItem[], deps: BatchDeps): P
   const results: TranslateItemResult[] = items.map((item) => ({ id: item.id, text: null }));
   if (items.length === 0) return results;
 
-  const glossaryHash = hashString(JSON.stringify(deps.glossary ?? []));
-  const promptHash = hashString(deps.systemPrompt ?? '');
-  const configHash = hashString(
-    JSON.stringify({ baseUrl: deps.engineConfig.baseUrl ?? '', model: deps.engineConfig.model ?? '' }),
-  );
-  const keys = items.map((item) =>
-    buildCacheKey({
-      engineId: deps.engine.id,
-      configHash,
-      // 源语言也进 key：`sourceLang` 是设置项、会一路传到 `TranslateRequest.from`，
-      // 它不参与 key 时，改了源语言就会命中按另一种语义翻出来的旧译文（见 core/hash.ts）。
-      sourceLang: deps.sourceLang,
-      targetLang: deps.targetLang,
-      glossaryHash,
-      promptHash,
-      text: item.text,
-    }),
-  );
+  const keyOf = createCacheKeyFactory(deps);
+  // 源语言、术语表、提示词与 token 指纹都在工厂里进入 key（见 core/hash.ts）；批量与流式共用。
+  const keys = items.map((item) => keyOf(item.text, item.tokenSignature ?? ''));
 
   // CacheLike 是鸭子类型接口，读失败由实现自行决定抛不抛；这里自己兜住，
   // 最坏只是把命中的条目也当成未命中重翻一遍，好过把异常抛出 translateBatch。
@@ -237,7 +371,24 @@ export async function translateBatch(items: TranslateItem[], deps: BatchDeps): P
   } catch {
     cached = new Map();
   }
+  /**
+   * 缓存键**照抄当初算的那一个**（`keys[index]`），命中与未命中都一样，
+   * 但**只给带 token 的段**：只有它们会走 F1 回退（`renderer` 的占位符判定），
+   * 也只有它们用得上一个"把这条译文删掉"的把手。其余段带上它只是让每条响应多一个
+   * 从没人读的字段——而响应是要过消息边界的。
+   *
+   * 为什么要带：后台认为自己这次是**成功的**（HTTP 200 + 一段文本），于是坏译文已经
+   * 进了缓存；而"这段译文的占位符对不对得上"只有内容脚本知道（它持有 token 登记表）。
+   * 不带 key，内容脚本算不出来——键里有 `engineId` / `configHash` / 术语表与提示词指纹，
+   * 这些字段**刻意**不在内容脚本能拿到的 `UiSettings` 投影里。
+   *
+   * 命中时同样要带：命中就意味着这个 key 上正躺着一条（可能是坏的）译文。
+   */
+  const cacheKeyOf = (index: number): string | undefined =>
+    (items[index].tokenSignature ?? '') === '' ? undefined : keys[index];
+
   const missing: number[] = [];
+  const hits: TranslateItemResult[] = [];
   items.forEach((item, index) => {
     // 空文本不进引擎也不进缓存：'' 写进缓存与"翻成了空"无法区分，发给引擎也只是
     // 白发一次请求。但空白条目要原样返回：把 '  \n ' 改写成 '' 会让内容脚本清空一个
@@ -248,9 +399,15 @@ export async function translateBatch(items: TranslateItem[], deps: BatchDeps): P
     }
     const hit = cached.get(keys[index]);
     if (hit === undefined) missing.push(index);
-    else results[index] = { id: item.id, text: hit };
+    // 命中也要把 key 带回去：见 `settle` 里那句注释——命中意味着这个 key 上正躺着一条译文，
+    // 它坏掉时同样得靠这个 key 删掉。
+    else {
+      results[index] = { id: item.id, text: hit, cacheKey: cacheKeyOf(index) };
+      if (deps.onCacheHits) hits.push(results[index]);
+    }
   });
   if (missing.length === 0) return results;
+  if (hits.length && !deps.signal?.aborted) deps.onCacheHits?.(hits);
 
   /**
    * 同一批里**字面完全相同**的文本只翻一次。
@@ -285,12 +442,13 @@ export async function translateBatch(items: TranslateItem[], deps: BatchDeps): P
       results[index] = {
         id: items[index].id,
         text: null,
+        cacheKey: cacheKeyOf(index),
         code: translation.code,
         message: translation.message,
       };
       return true;
     }
-    results[index] = { id: items[index].id, text: translation };
+    results[index] = { id: items[index].id, text: translation, cacheKey: cacheKeyOf(index) };
     toCache.set(keys[index], translation);
     return false;
   };
@@ -314,6 +472,7 @@ export async function translateBatch(items: TranslateItem[], deps: BatchDeps): P
   // 放进同一个 try 会把"翻译成功但没缓存上"上报成整批失败，给用户一个错误的重试按钮。
   // 因此这里单独兜住异常——CacheLike 是鸭子类型接口，不能假定实现不抛错，
   // 而 translateBatch 的对外契约是绝不抛错。
+  if (deps.signal?.aborted || results.some(item => item.code === 'ABORTED')) return results;
   try {
     await deps.cache.putMany(toCache);
   } catch {

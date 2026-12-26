@@ -8,10 +8,11 @@
  *   `expect({kind:'before',node:克隆体}).toEqual({…原节点})` → **PASS**
  * 也就是"落点/载体指错成了一个同构节点"在 `toEqual` 下是假通过，必须比身份。
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DomRenderer } from '../../src/content/renderer';
 import { collectSegments } from '../../src/content/extractor';
 import type { ExtractedSegment } from '../../src/content/extractor';
+import { MOUNT_CHUNK } from '../../src/content/mount-scheduler';
 
 function paragraph(text: string): ExtractedSegment {
   const element = document.createElement('p');
@@ -301,7 +302,7 @@ describe('DomRenderer 仅译文模式', () => {
     const [segment] = collectSegments(document.body, { targetLang: 'zh-Hans' });
 
     const renderer = new DomRenderer(document, 'translated-only');
-    renderer.mount(segment, 'done', '点击这里');
+    renderer.mount(segment, 'done', '点击{{1}}这里{{2}}');
 
     const order = Array.from(p.childNodes).map((node) =>
       node.nodeType === Node.TEXT_NODE ? '#text' : (node as Element).nodeName,
@@ -376,7 +377,7 @@ describe('DomRenderer 仅译文模式', () => {
     expect(segment.element).toBe(p);
 
     const renderer = new DomRenderer(document, 'translated-only');
-    renderer.mount(segment, 'done', '点击这里');
+    renderer.mount(segment, 'done', '点击{{1}}这里{{2}}');
 
     const link = p.querySelector('a');
     // 旧的就地替换实现在这里会把 <a> 永久销毁（所以它当年干脆退回双语）；
@@ -630,11 +631,12 @@ describe('DomRenderer 仅译文模式：inline 载体包卡片（digitalocean �
   });
 });
 
-describe('DomRenderer 仅译文模式：单一链接为主的段落保留链接指引', () => {
+describe('DomRenderer 译文保留各自的行内链接', () => {
   /** nature.com 作者署名行的形状：整段几乎就是一个链接。 */
   const BYLINE_HTML =
     '<p id="p">By <a id="l" href="https://example.com/auth" ' +
     'style="color: rgb(0, 102, 204); text-decoration-line: underline">Davide Castelvecchi</a></p>';
+  const MARKED = '作者：{{1}}达维德·卡斯泰尔韦基{{2}}';
   const TRANSLATION = '作者：达维德·卡斯泰尔韦基';
 
   function hostOf(element: Element): Element | undefined {
@@ -656,12 +658,12 @@ describe('DomRenderer 仅译文模式：单一链接为主的段落保留链接�
 
     const [segment] = collectSegments(document.body, { targetLang: 'zh-Hans' });
     const renderer = new DomRenderer(document, 'translated-only');
-    renderer.mount(segment, 'done', TRANSLATION);
+    renderer.mount(segment, 'done', MARKED);
 
     const anchor = shadowAnchor(p);
     expect(anchor).not.toBeNull();
     expect(anchor?.getAttribute('href')).toBe('https://example.com/auth'); // 存在且正确 = 可点；不做真导航断言
-    expect(anchor?.textContent).toBe(TRANSLATION);
+    expect(anchor?.textContent).toBe('达维德·卡斯泰尔韦基');
     expect(anchor?.style.textDecorationLine).toBe('underline');
     expect(anchor?.style.color).toBe(expectedColor);
     // 可见文本仍是译文本身（包成链接没有把文字弄丢或弄脏）。
@@ -684,58 +686,23 @@ describe('DomRenderer 仅译文模式：单一链接为主的段落保留链接�
     expect(shadowAnchor(p)).toBeNull(); // 错误标注不包链接（原文此刻已放回可见，真链接就在原地可点）
 
     renderer.mount(segment, 'pending');
-    renderer.update(segment.id, TRANSLATION);
+    renderer.update(segment.id, MARKED);
     expect(shadowAnchor(p)?.getAttribute('href')).toBe('https://example.com/auth');
     expect(visibleText(p)).toBe(TRANSLATION);
   });
 
-  it('一段正文里只有一个小链接（占比 < 0.6）：译文保持纯文本，防止整段变蓝', () => {
-    document.body.innerHTML =
-      '<p id="p">Introduction paragraph text about climate research findings ' +
-      'with plenty more words describing the study in detail <a href="https://example.com/supplement">supplement</a></p>';
-    const p = document.getElementById('p') as HTMLElement;
-    const [segment] = collectSegments(document.body, { targetLang: 'zh-Hans' });
-    const renderer = new DomRenderer(document, 'translated-only');
-    renderer.mount(segment, 'done', '译文');
-
-    expect(shadowAnchor(p)).toBeNull();
-    expect(bodyTextOf(hostOf(p) as Element)).toBe('译文');
-    expect(visibleText(p)).toBe('译文');
-  });
-
-  it('阈值恰好取到 0.6 时包；0.5x 时不包（边界钉死）', () => {
-    // 段文本 'Lead-in abcdefghijkl' = 20 字符，链接文本 12 → 12/20 = 0.6 → 包。
-    document.body.innerHTML = '<p id="p">Lead-in <a href="https://example.com/x">abcdefghijkl</a></p>';
-    let p = document.getElementById('p') as HTMLElement;
-    let [segment] = collectSegments(document.body, { targetLang: 'zh-Hans' });
-    expect(segment.text).toBe('Lead-in abcdefghijkl');
-    let renderer = new DomRenderer(document, 'translated-only');
-    renderer.mount(segment, 'done', '译文');
-    expect(shadowAnchor(p)).not.toBeNull();
-
-    // 段文本多一个字符 → 12/21 < 0.6 → 不包。
-    document.body.innerHTML = '<p id="p">Lead-in1 <a href="https://example.com/x">abcdefghijkl</a></p>';
-    p = document.getElementById('p') as HTMLElement;
-    [segment] = collectSegments(document.body, { targetLang: 'zh-Hans' });
-    renderer = new DomRenderer(document, 'translated-only');
-    renderer.mount(segment, 'done', '译文');
-    expect(shadowAnchor(p)).toBeNull();
-  });
-
-  it('段落里有两个 <a href>：语义不明，保持纯文本（哪怕第一个单独看已过阈值）', () => {
-    // 形状刻意让 link1 占 19/31 ≥ 0.6——拦住它的必须**只有**"恰好一个"这条闸，
-    // 不然变异实验分不清是占比救的还是数量闸生效的。
-    document.body.innerHTML =
-      '<p id="p"><a href="https://a.example/one">Davide Castelvecchi</a> &amp; <a href="https://b.example/two">Liz Else</a></p>';
-    const p = document.getElementById('p') as HTMLElement;
-    const [segment] = collectSegments(document.body, { targetLang: 'zh-Hans' });
-    expect(segment.text).toBe('Davide Castelvecchi & Liz Else');
-    const renderer = new DomRenderer(document, 'translated-only');
-    renderer.mount(segment, 'done', '译文');
-
-    expect(shadowAnchor(p)).toBeNull();
-    expect(bodyTextOf(hostOf(p) as Element)).toBe('译文');
-  });
+  it.each(['Lead-in', 'Lead-in1', 'See the supplementary information for more details about'])(
+    '无论占比，只允许链接文字可点击 %s', (prefix) => {
+      document.body.innerHTML = '<p>' + prefix + ' <a href="https://example.com/x">abcdefghijkl</a></p>';
+      const [segment] = collectSegments(document.body, { targetLang: 'zh-Hans' });
+      expect(segment.text).toBe(prefix + ' {{1}}abcdefghijkl{{2}}');
+      new DomRenderer(document, 'translated-only').mount(segment, 'done', '请看{{1}}补充信息{{2}}。');
+      const p = segment.element;
+      expect(visibleText(p)).toBe('请看补充信息。');
+      expect(shadowAnchor(p)?.textContent).toBe('补充信息');
+      expect(shadowAnchor(p)?.href).toBe('https://example.com/x');
+    },
+  );
 
   it.each([
     ['javascript:', 'javascript:document.title="pwned"'],
@@ -769,9 +736,7 @@ describe('DomRenderer 仅译文模式：单一链接为主的段落保留链接�
     const mail = shadowAnchor(document.getElementById('p1') as HTMLElement);
     expect(mail).not.toBeNull();
     expect(mail?.getAttribute('href')).toBe('mailto:author@example.com');
-    // 页内 #锚点：p2 整段文本里链接占比不足，不包是**占比规则**的正确行为——
-    // 协议允许性由 mailto 分支钉；相对 http 解析在阈值用例里天然是通过协议校验的。
-    expect(shadowAnchor(document.getElementById('p2') as HTMLElement)).toBeNull();
+    expect(shadowAnchor(document.getElementById('p2') as HTMLElement)?.hash).toBe('#section-one');
   });
 
   it('隐藏的子树里的链接不计数也不参与包裹（占比按可见文本算）', () => {
@@ -781,9 +746,9 @@ describe('DomRenderer 仅译文模式：单一链接为主的段落保留链接�
     const p = document.getElementById('p') as HTMLElement;
     const [segment] = collectSegments(document.body, { targetLang: 'zh-Hans' });
     // 采集端就把隐藏 span 排除了——链接判据必须同一口径，否则"恰好一个"被隐藏链接搅黄。
-    expect(segment.text).toBe('By Davide Castelvecchi');
+    expect(segment.text).toBe('By {{1}}Davide Castelvecchi{{2}}');
     const renderer = new DomRenderer(document, 'translated-only');
-    renderer.mount(segment, 'done', TRANSLATION);
+    renderer.mount(segment, 'done', MARKED);
     expect(shadowAnchor(p)?.getAttribute('href')).toBe('https://example.com/auth');
   });
 
@@ -795,37 +760,34 @@ describe('DomRenderer 仅译文模式：单一链接为主的段落保留链接�
     const body = document.getElementById('body') as HTMLElement;
     const segments = collectSegments(document.body, { targetLang: 'zh-Hans' });
     expect(segments.map((s) => s.text)).toEqual([
-      'By Davide Castelvecchi',
-      'See unrelated doc link for details about this',
+      'By {{1}}Davide Castelvecchi{{2}}',
+      'See {{1}}unrelated doc link{{2}} for details about this',
     ]);
 
     const renderer = new DomRenderer(document, 'translated-only');
     for (const segment of segments) renderer.mount(segment, 'done', `译:${segment.text}`);
 
-    // 本段（容器直接文本）几乎全是它的链接 → 包；链接节点已搬进本段的隐藏 span。
     const bylineHosts = Array.from(box.querySelectorAll(':scope > jy-translation'));
     expect(bylineHosts).toHaveLength(1);
     const anchor = bylineHosts[0]?.shadowRoot?.querySelector('a') as HTMLAnchorElement | null;
     expect(anchor?.getAttribute('href')).toBe('https://example.com/auth');
 
-    // 兄弟段落自己链接占比不足 → 纯文本；它的链接没有污染本段判定。
     expect(bodyTextOf(hostOf(body) as Element)).toBe('译:See unrelated doc link for details about this');
     const bodyAnchor = body.querySelector('jy-translation')?.shadowRoot?.querySelector('a');
-    expect(bodyAnchor).toBeNull();
+    expect(bodyAnchor?.getAttribute('href')).toBe('https://other.example/doc');
   });
 
-  it('双语模式：这个段落的行为与改动前逐字一致（不藏原文、译文纯文本、还原回原样）', () => {
+  it('双语模式：原文与译文的链接都可点击且能还原', () => {
     document.body.innerHTML = BYLINE_HTML;
     const p = document.getElementById('p') as HTMLElement;
     const pristine = p.outerHTML;
     const originalLink = document.getElementById('l') as HTMLAnchorElement;
     const [segment] = collectSegments(document.body, { targetLang: 'zh-Hans' });
     // 既有形状：段里有行内子元素 → 整元素段仍成段，但带 textRun（不可就地替换），
-    // 双语宿主因此落在**段尾内部**。本条钉的是"链接包译文不渗透进双语模式"。
 
     const renderer = new DomRenderer(document, 'bilingual');
     renderer.mount(segment, 'pending');
-    renderer.update(segment.id, TRANSLATION);
+    renderer.update(segment.id, MARKED);
 
     // 原文没有被搬进任何隐藏 span：链接节点还在原位、属性未动、一个字符没改。
     expect(p.querySelector('[data-jy-originals]')).toBeNull();
@@ -834,10 +796,9 @@ describe('DomRenderer 仅译文模式：单一链接为主的段落保留链接�
     expect(originalLink.textContent).toBe('Davide Castelvecchi');
     expect(p.firstChild?.textContent).toBe('By ');
 
-    // 译文是纯文本：链接包译文**不**渗透进双语模式。
     const host = p.querySelector('jy-translation') as Element;
     expect(host).not.toBeNull();
-    expect(host.shadowRoot?.querySelector('a')).toBeNull();
+    expect(host.shadowRoot?.querySelector('a')?.href).toBe(originalLink.href);
     expect(host.shadowRoot?.querySelector('.jy-body')?.textContent).toBe(TRANSLATION);
 
     // 更强的"逐字一致"证据：还原之后整段回到翻译前的原样（标记全清、结构未动）。
@@ -914,7 +875,7 @@ describe('DomRenderer 仅译文模式：失败态', () => {
 
   it('失败时把原文放回来，重试时再藏起来', () => {
     // 这条守的是一个很容易被忽略的可用性后果：整页失败（没填 Key、断网、限流）时，
-    // 如果原文还藏着，页面上就只剩一片红字——用户连想读的原文都看不见，得先按 Alt+T。
+    // 如果原文还藏着，页面上就只剩一片红字——用户连想读的原文都看不见，得先按 Alt+W。
     // 那比"遮挡"更糟：遮挡只是多了一倍文字，这个是把内容整个拿走了。
     const segment = paragraph('Hello world');
     const renderer = new DomRenderer(document, 'translated-only');
@@ -1196,5 +1157,287 @@ describe('DomRenderer 文本段（混合内容里的直接文本）', () => {
     expect(document.body.innerHTML).toBe(before);
     expect(document.querySelector('[data-jy-id]')).toBeNull();
     expect(document.querySelector('[data-jy-translated]')).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T2：**分批挂载**（`mountDeferred` / `flushMount` / `cancelDeferredMount`）
+//
+// 旧行为是 `translatePage()` 在发出第一批请求**之前**同步挂完全部宿主：600 段页面 =
+// 600 次 `attachShadow` + 600 份样式 + 一次隐藏原文的 DOM 搬移，全在用户按完 Alt+W 的
+// 同一个任务里。现在首屏同步、其余按文档序每帧 {@link MOUNT_CHUNK} 段推进。
+// ---------------------------------------------------------------------------
+
+/** 页面上的全部译文宿主。 */
+function allHosts(): Element[] {
+  return Array.from(document.querySelectorAll('jy-translation'));
+}
+
+/**
+ * 把元素推到折叠线以下。
+ *
+ * 必须显式做这件事：jsdom 的 `getBoundingClientRect()` 恒为全 0（等于"每一段都在首屏"），
+ * 不推下去 `mount-scheduler` 会一律同步挂载，分片这一段压根测不到。
+ */
+function pushBelowFold(element: HTMLElement, top = 5000): void {
+  element.getBoundingClientRect = (): DOMRect =>
+    ({ top, bottom: top + 60, left: 0, right: 800, width: 800, height: 60, x: 0, y: top, toJSON: () => ({}) });
+}
+
+/** 折叠线以下的段落（id 按 index 区分：`paragraph()` 那个助手的 id 是固定的）。 */
+function belowFold(index: number, text: string): ExtractedSegment {
+  const element = document.createElement('p');
+  element.textContent = text;
+  document.body.append(element);
+  pushBelowFold(element, 5000 + index * 120);
+  return { id: `jy-fold-${index}`, text, order: index, element, anchor: { kind: 'auto' } };
+}
+
+/**
+ * 帧回调替身：手控"什么时候到下一帧"，并且 `cancelAnimationFrame` **真的**取消。
+ *
+ * 取消必须真生效，否则 `cancel()` 之后的帧回调还会跑，`cancelDeferredMount()` 那一条
+ * 断言（"之后一个都不挂"）会在替身的一记假取消下变成假通过。
+ */
+function installFakeFrames(): { runFrame(): void; pending(): number } {
+  const queued = new Map<number, () => void>();
+  let handle = 0;
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback): number => {
+    handle += 1;
+    queued.set(handle, () => callback(0));
+    return handle;
+  });
+  vi.stubGlobal('cancelAnimationFrame', (id: number): void => {
+    queued.delete(id);
+  });
+  return {
+    runFrame(): void {
+      const batch = Array.from(queued.values());
+      queued.clear();
+      for (const run of batch) run();
+    },
+    pending: () => queued.size,
+  };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('DomRenderer 分批挂载（T2）', () => {
+  it('首屏内的段**同步**挂载：不等帧（用户不会看到"翻了一半"）', () => {
+    const frames = installFakeFrames();
+    const renderer = new DomRenderer(document, 'bilingual');
+    renderer.mountDeferred(paragraph('Hello world'), 'queued');
+
+    expect(allHosts()).toHaveLength(1);
+    expect(renderer.pendingMounts).toBe(0);
+    expect(frames.pending()).toBe(0);
+  });
+
+  it(`折叠线以下的段每帧最多挂 ${MOUNT_CHUNK} 段，帧数 = ceil(段数/${MOUNT_CHUNK})`, () => {
+    const frames = installFakeFrames();
+    const renderer = new DomRenderer(document, 'bilingual');
+    const count = 100;
+    for (let i = 0; i < count; i += 1) renderer.mountDeferred(belowFold(i, `Paragraph number ${i}`), 'queued');
+
+    // 一个都没挂：它们都在折叠线以下，首屏那一批是空的。
+    expect(allHosts()).toHaveLength(0);
+    expect(renderer.pendingMounts).toBe(count);
+
+    let framesUsed = 0;
+    while (renderer.pendingMounts > 0 && framesUsed < 20) {
+      frames.runFrame();
+      framesUsed += 1;
+    }
+    expect(framesUsed).toBe(Math.ceil(count / MOUNT_CHUNK));
+    expect(allHosts()).toHaveLength(count);
+    // 挂完就不再排帧：一个 600 段的页面不该在后台空转几百个 rAF。
+    expect(frames.pending()).toBe(0);
+  });
+
+  it('flushMount() 把剩下的**全部同步**挂完，并返回这次挂载的段数', () => {
+    const frames = installFakeFrames();
+    const renderer = new DomRenderer(document, 'bilingual');
+    for (let i = 0; i < 100; i += 1) renderer.mountDeferred(belowFold(i, `Paragraph number ${i}`), 'queued');
+
+    expect(renderer.flushMount()).toBe(100);
+    expect(allHosts()).toHaveLength(100);
+    expect(renderer.pendingMounts).toBe(0);
+    // 队列空了 ⇒ 之前排的那一帧必须已经取消，否则它会再跑一次空泵。
+    expect(frames.pending()).toBe(0);
+  });
+
+  it('startFetching() 先把这一批挂上（译文回来时得有落点），且不重复挂', () => {
+    const frames = installFakeFrames();
+    const renderer = new DomRenderer(document, 'bilingual');
+    const segments = [0, 1, 2, 3, 4].map((i) => belowFold(i, `Paragraph number ${i}`));
+    for (const segment of segments) renderer.mountDeferred(segment, 'queued');
+    expect(allHosts()).toHaveLength(0);
+
+    renderer.startFetching(segments.map((segment) => segment.id));
+
+    expect(allHosts()).toHaveLength(5);
+    // 并且从「排队中…」升级成「翻译中…」。
+    const body = allHosts()[0]?.shadowRoot?.querySelector('.jy-body');
+    expect(body?.classList.contains('jy-pending')).toBe(true);
+    expect(body?.classList.contains('jy-queued')).toBe(false);
+    // 帧回调随后到来时这一段已经被摘出队列：不会挂第二次。
+    frames.runFrame();
+    expect(allHosts()).toHaveLength(5);
+  });
+
+  it('cancelDeferredMount() 是**真的丢**：之后的帧一个都不挂', () => {
+    const frames = installFakeFrames();
+    const renderer = new DomRenderer(document, 'bilingual');
+    for (let i = 0; i < 100; i += 1) renderer.mountDeferred(belowFold(i, `Paragraph number ${i}`), 'queued');
+
+    expect(renderer.cancelDeferredMount()).toBe(100);
+    expect(renderer.pendingMounts).toBe(0);
+
+    frames.runFrame();
+    frames.runFrame();
+    expect(allHosts()).toHaveLength(0);
+    expect(frames.pending()).toBe(0);
+  });
+
+  it('restore() 先取消待挂载：宿主 0、标记 0、逐字节回到翻译前', () => {
+    const frames = installFakeFrames();
+    const renderer = new DomRenderer(document, 'translated-only');
+    const firstScreen = paragraph('Visible at once');
+    const rest = [1, 2, 3].map((i) => belowFold(i, `Below the fold ${i}`));
+    const before = document.body.innerHTML;
+    for (const segment of [firstScreen, ...rest]) renderer.mountDeferred(segment, 'queued');
+    // 只有首屏那一段真的挂上了，其余三段还在队列里——这正是"还原之后又插一批宿主"的现场。
+    expect(allHosts()).toHaveLength(1);
+
+    renderer.restore();
+
+    expect(allHosts()).toHaveLength(0);
+    expect(document.querySelectorAll(JY_MARKERS)).toHaveLength(0);
+    expect(document.body.innerHTML).toBe(before);
+    // 即便帧回调真的来了，队列也是空的：cancel 已经把它们丢了。
+    frames.runFrame();
+    expect(allHosts()).toHaveLength(0);
+  });
+
+  it('mountDeferred 照常登记 token：延迟挂载的段，译文里的 {{n}} 仍然还原成节点', () => {
+    document.body.innerHTML = '<p>Call <code>useEffect</code> once per render.</p>';
+    const segments = collectSegments(document.body, { targetLang: 'zh-Hans' });
+    expect(segments).toHaveLength(1);
+    const segment = segments[0];
+    if (segment === undefined) throw new Error('没采到段落');
+    pushBelowFold(segment.element);
+
+    const renderer = new DomRenderer(document, 'translated-only');
+    renderer.mountDeferred(segment, 'queued');
+    expect(allHosts()).toHaveLength(0);
+
+    renderer.startFetching([segment.id]);
+    renderer.update(segment.id, '译·Call {{1}} once per render.');
+
+    const body = allHosts()[0]?.shadowRoot?.querySelector('.jy-body');
+    // 占位符还原成带样式的行内节点，而不是把 `{{1}}` 按字面显示给用户。
+    expect(body?.textContent ?? '').not.toContain('{{1}}');
+    expect(body?.querySelector('[data-jy-token]')?.textContent).toBe('useEffect');
+  });
+});
+
+describe('DomRenderer 账本巡检（宿主被页面带走）', () => {
+  /** 造一段并挂进 body；id 由调用方给，同一个渲染器里必须唯一。 */
+  function segmentOf(id: string, text: string): ExtractedSegment {
+    const element = document.createElement('p');
+    element.textContent = text;
+    document.body.append(element);
+    return { id, text, order: 0, element, anchor: { kind: 'auto' } };
+  }
+
+  it('宿主被移除后剪掉条目；重复调用不再有东西可剪', () => {
+    const renderer = new DomRenderer(document, 'translated-only');
+    renderer.mount(segmentOf('a', 'Hello world'), 'done', '你好世界');
+
+    const host = document.querySelector('jy-translation');
+    if (!(host instanceof HTMLElement)) throw new Error('没挂上宿主');
+    host.remove();
+
+    expect(renderer.pruneDetached()).toBe(1);
+    expect(renderer.pruneDetached()).toBe(0);
+  });
+
+  it('仍然连在文档上的宿主不会被剪', () => {
+    const renderer = new DomRenderer(document, 'translated-only');
+    renderer.mount(segmentOf('a', 'Hello world'), 'done', '你好世界');
+    renderer.mount(segmentOf('b', 'Second paragraph'), 'done', '第二段');
+
+    expect(renderer.pruneDetached()).toBe(0);
+    expect(document.querySelectorAll('jy-translation')).toHaveLength(2);
+  });
+
+  it('剪掉的那一条不再被 update 写回：迟到的译文不会在页面上复活', () => {
+    const renderer = new DomRenderer(document, 'translated-only');
+    const segment = segmentOf('a', 'Hello world');
+    renderer.mount(segment, 'pending');
+
+    const host = document.querySelector('jy-translation');
+    if (!(host instanceof HTMLElement)) throw new Error('没挂上宿主');
+    host.remove();
+    expect(renderer.pruneDetached()).toBe(1);
+
+    // 不抛错、也不在 body 里凭空造一个宿主出来。
+    expect(() => renderer.update('a', '你好世界')).not.toThrow();
+    expect(document.querySelectorAll('jy-translation')).toHaveLength(0);
+  });
+
+  it('剪掉时摘掉原文元素上的 data-jy-translated：容器还在时那一段以后还能被重采', () => {
+    const renderer = new DomRenderer(document, 'translated-only');
+    const segment = segmentOf('a', 'Hello world');
+    renderer.mount(segment, 'done', '你好世界');
+    expect(segment.element.getAttribute('data-jy-translated')).toBe('1');
+
+    const host = document.querySelector('jy-translation');
+    if (!(host instanceof HTMLElement)) throw new Error('没挂上宿主');
+    host.remove();
+    renderer.pruneDetached();
+
+    // 标记是"译文正挂在页面上"的断言；宿主都没了，断言不成立，留着会让这一棵子树永久不翻。
+    expect(segment.element.hasAttribute('data-jy-translated')).toBe(false);
+  });
+
+  it('挂满一个巡检周期就自动剪一次（不需要外部调用 pruneDetached）', () => {
+    const renderer = new DomRenderer(document, 'translated-only');
+    for (let i = 0; i < 64; i += 1) {
+      renderer.mount(segmentOf(`s${String(i)}`, `Paragraph ${String(i)}`), 'done', `第 ${String(i)} 段`);
+    }
+
+    const first = document.querySelector('jy-translation');
+    if (!(first instanceof HTMLElement)) throw new Error('没挂上宿主');
+    first.remove();
+
+    // 第 65 次挂载先巡检、再挂：巡检若没接上，这里会读到 1。
+    renderer.mount(segmentOf('s64', 'Paragraph 64'), 'done', '第 64 段');
+    expect(renderer.pruneDetached()).toBe(0);
+  });
+});
+
+describe('DomRenderer 账本巡检：双语模式的标记', () => {
+  it('双语模式下宿主被移走时也摘掉 data-jy-translated（那一块以后还能被重采）', () => {
+    const element = document.createElement('p');
+    element.textContent = 'Hello world';
+    // 采集端会给成段元素打上 data-jy-id（`extractor.ts`），巡检靠它回到文档里找元素。
+    element.setAttribute('data-jy-id', 'b1');
+    document.body.append(element);
+    const segment: ExtractedSegment = { id: 'b1', text: 'Hello world', order: 0, element, anchor: { kind: 'auto' } };
+
+    const renderer = new DomRenderer(document, 'bilingual');
+    renderer.mount(segment, 'done', '你好世界');
+    // 双语模式同样在原文元素上写标记（见 ensureHost）——它不是仅译文模式专有的。
+    expect(element.getAttribute('data-jy-translated')).toBe('1');
+
+    const host = document.querySelector('jy-translation');
+    if (!(host instanceof HTMLElement)) throw new Error('没挂上宿主');
+    host.remove();
+
+    expect(renderer.pruneDetached()).toBe(1);
+    expect(element.hasAttribute('data-jy-translated')).toBe(false);
   });
 });

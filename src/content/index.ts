@@ -1,17 +1,43 @@
 // src/content/index.ts
+import { pickMainRoot } from '../core/main-content';
 import { runPool } from '../core/pool';
+import { sanitizePageTitle } from '../core/prompt-presets';
 import { planBatches, type TextSegment } from '../core/segmenter';
-import { isNeverTranslate } from '../core/site-rules';
+import { isNeverTranslate, resolveEffectiveMainContentOnly, resolveSiteScope } from '../core/site-rules';
 import { RETRYABLE_CODES } from '../engines/types';
-import { isAttemptMessage, MSG, type PageState, type TranslateItemResult, type TranslateTextsResponse } from '../shared/messages';
-import { DEFAULT_SETTINGS, loadUiSettings, type DisplayMode, type UiSettings } from '../shared/settings';
+import {
+  isCacheHitsMessage,
+  isAttemptMessage,
+  MSG,
+  type PageState,
+  type SetPageScopeMessage,
+  type SetPageScopeResponse,
+  type TranslateItemResult,
+  type TranslateTextsMessage,
+  type TranslateTextsResponse,
+} from '../shared/messages';
+import {
+  AUTO_TRANSLATE_HINT_KEY,
+  SETTINGS_KEY,
+  DEFAULT_SETTINGS,
+  loadUiSettings,
+  parseAutoTranslateHint,
+  type AutoTranslateHint,
+  type DisplayMode,
+  type UiSettings,
+} from '../shared/settings';
 import { collectSegments, pageHasKana, type ExtractedSegment, type ExtractorOptions } from './extractor';
-import { installDiagnose } from './diagnose';
+import { decideAutoTranslate } from './auto-translate';
+import { detectFrameRole } from './frame';
+import { tokenSignature } from './inline-token';
+import { installDiagnose, type MainContentFlag } from './diagnose';
 import { createFreezeWatchdog } from './freeze-watchdog';
 import { createHoverTranslator, type HoverController } from './hover';
-import { createThrottle } from './throttle';
-import { clearProgress, showProgress } from './progress';
-import type { InlineTranslation } from './inline-types';
+import { createViewportQueue } from './viewport';
+import { createThrottle, type Throttle } from './throttle';
+import { clearProgress, createRoundProgress } from './progress';
+import { streamInline } from './stream-client';
+import type { InlineOptions, InlineTranslation } from './inline-types';
 import { createIncrementalObserver } from './observer';
 import { DomRenderer } from './renderer';
 import { createSelectionTranslator, type SelectionController } from './selection';
@@ -24,13 +50,47 @@ import { toast } from './toast';
  * 它给"一轮"一个身份，解决两件靠 `running` 一个布尔量表达不了的事：
  *
  * - **还原必须立刻放行下一次翻译**。还原把 renderer 置空了，但上一轮可能还在飞；
- *   如果 running 一直卡到那一轮跑完，用户"还原 → 再翻译"（Alt+T 连按两下就是这条路径）
+ *   如果 running 一直卡到那一轮跑完，用户"还原 → 再翻译"（Alt+W 连按两下就是这条路径）
  *   期间的所有请求都会被入口守卫悄悄吞掉——监听器照常回响应，页面什么都不做。
  * - **旧的一轮不能回来干扰新的一轮**。被接管的那一轮在 await 返回后要安静退出：
  *   不写状态（renderer / 页面级提示属于新的一轮）、也不能在 finally 里把新的一轮的
  *   running 守卫清掉（否则新的一轮在飞时又放进来第三个 renderer）。
  */
 let generation = 0;
+interface PageSession {
+  id: string;
+  controller: AbortController;
+  href: string;
+  rounds: number;
+  viewport?: ReturnType<typeof createViewportQueue>;
+  hits: Map<string, (hit: TranslateItemResult) => void>;
+}
+let session: PageSession | null = null;
+
+function createPageSession(): PageSession {
+  // HTTP 页没有 randomUUID，getRandomValues 仍可用。
+  const id = crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+  const controller = new AbortController();
+  // 隔离世界里覆写 history.pushState 捕捉不到站点自己的调用。
+  const timer = setInterval(checkLocation, 250);
+  controller.signal.addEventListener('abort', () => clearInterval(timer), { once: true });
+  return { id, controller, rounds: 0, hits: new Map(), href: location.href };
+}
+
+function cancelSession(): void {
+  const old = session;
+  session = null;
+  if (!old) return;
+  old.hits.clear();
+  old.controller.abort();
+  try {
+    void chrome.runtime.sendMessage({ type: MSG.CANCEL_TRANSLATION, payload: { sessionId: old.id } })
+      .catch(() => undefined);
+  } catch {
+    // pagehide 时扩展上下文可能已经失效。
+  }
+}
+
 let renderer: DomRenderer | null = null;
 let segments: ExtractedSegment[] = [];
 let running = false;
@@ -51,6 +111,33 @@ let pageSnapshot: UiSettings | null = null;
  * 每轮重读全文对大页面就是 O(整页) 的字符串拼接，而页面是不是日文页面不会中途翻转。
  */
 let pageKanaSnapshot = false;
+/**
+ * 本轮的**正文根**（T4 的「仅正文」）：`null` = 整页（`document.body`）。
+ *
+ * 与 `pageSnapshot` 同生同灭，且**增量轮沿用同一份**——"只翻正文"说的是这一页的采集范围，
+ * 翻译之后长出来的导航/评论不该因为走了增量那条路就被翻出来（那样开关就成了半个开关）。
+ */
+let pageRoot: Element | null = null;
+/**
+ * 本轮正文识别的读数（T4，只进诊断输出）：开关状态 + 选根的那一行理由。
+ *
+ * 页面没在翻译状态时它报的是**设置默认值**而不是 null：诊断要回答"这段为什么没翻"，
+ * 而"下一轮会用哪一档"在那一刻是已知的（默认档）。理由那一行如实写"本轮未开始"。
+ */
+let pageMainContent: MainContentFlag = {
+  enabled: DEFAULT_SETTINGS.mainContentOnly,
+  reason: '本轮未开始（页面还没翻译过）',
+};
+/**
+ * 当页的**临时**作用域覆盖（弹窗的「仅正文 / 整页」切换，T4）。
+ *
+ * 三条边界，都是为了"它不是设置"：
+ * 1. **只存内存**：不写存储、不写站点规则——刷新即失效，换个标签页也不继承；
+ * 2. **只影响下一次采集**：已经翻好的页面不会因为一切换就重采（回执里的 `translated`
+ *    就是让弹窗说"重新翻译此页生效"）；
+ * 3. **还原不清除**：用户切成「整页」往往正是为了还原后重翻一遍，清除它等于白切一次。
+ */
+let pageScopeOverride: boolean | null = null;
 const finished = new Set<string>();
 const failedIds = new Set<string>();
 
@@ -64,6 +151,26 @@ const failedIds = new Set<string>();
 const INSTANCE_TOKEN = Symbol('jinyi-content-instance');
 (globalThis as { __jinyiContentInstance?: symbol }).__jinyiContentInstance = INSTANCE_TOKEN;
 
+/**
+ * 这一份实例跑在主帧还是子帧（`all_frames: true` 之后每个 iframe 都会加载这份脚本）。
+ *
+ * **页面级的东西只归主帧**：状态回执、进度条、提示气泡、诊断模式、悬停/划词的手势监听。
+ * 子帧里再冒一份，用户看到的就是"小框里也有进度条"，而弹窗问状态时可能问到某个广告
+ * iframe 的 `{translated: false, total: 0}`——那是比"没翻译"更难查的错。
+ *
+ * **翻译本身不归主帧**：子帧收到 `TRANSLATE_PAGE` / `RESTORE_PAGE` 照常翻自己那份文档。
+ * 判定与"判不出来倒向主帧"的理由见 `frame.ts`。
+ */
+const IS_SUBFRAME = detectFrameRole(globalThis as { top?: unknown }) === 'subframe';
+
+/**
+ * 页面级提示的统一出口：子帧里什么都不弹。
+ *
+ * 为什么不是"在 toast 里判断"：`toast.ts` 是纯 UI 组件（它只认 document），把帧策略塞进去
+ * 会让它同时承担布局与"该不该存在"两件事。这里换个出口，调用点一个字都不用改语义。
+ */
+const notify: typeof toast = IS_SUBFRAME ? () => undefined : toast;
+
 function currentState(): PageState {
   return {
     translated: renderer !== null,
@@ -71,6 +178,9 @@ function currentState(): PageState {
     total: segments.length,
     done: finished.size,
     failed: failedIds.size,
+    // 只有当页**真的被切换过**才报：缺失的语义是"没有覆盖"（弹窗据此按设置显示），
+    // 报成 `true`/`false` 任何一个都会冒充成一次用户并没有做过的切换。
+    ...(pageScopeOverride === null ? {} : { scopeOverride: pageScopeOverride }),
   };
 }
 
@@ -145,18 +255,6 @@ function isRateLimited(response: TranslateTextsResponse): boolean {
   return Array.isArray(response.results) && response.results.some((item) => item.code === 'RATE_LIMIT');
 }
 
-/**
- * 把当前进度写进页面级进度条。
- *
- * 分子只给 `finished`（真的译出来的那些段），失败另算一项露出来——标签说的是"已译"，
- * 把失败混进分子就是文案与事实差一点（见 `progress.ts` 的 showProgress）。
- *
- * 不变量：`finished.size + failedIds.size ≤ segments.length`。挂起重发那条路径同样成立，
- * 因为重发前会先收回失败标记（见 `freezeWatch.add` 那一段）。
- */
-function reportProgress(): void {
-  showProgress(document, finished.size, segments.length, failedIds.size);
-}
 
 /**
  * 发一条消息给后台，**最多等 `batchTimeoutMs(该批字符数)`**。
@@ -168,14 +266,20 @@ function reportProgress(): void {
  * 定时器在两种收尾里都会清掉：内容脚本活在页面进程里，一个永不清除的定时器会被页面
  * 一直持有（页面上有几百个批次时就是几百个悬挂的定时器）。
  */
-function sendToBackground(message: unknown): Promise<TranslateTextsResponse> {
+function sendToBackground(message: TranslateTextsMessage, owner?: PageSession): Promise<TranslateTextsResponse> {
+  const signal = owner?.controller.signal;
+  if (owner) message.payload.sessionId = owner.id;
   return new Promise<TranslateTextsResponse>((resolve, reject) => {
     const timeoutMs = batchTimeoutMs(messageChars(message));
-    const timer = setTimeout(() => reject(new BackgroundTimeoutError(timeoutMs)), timeoutMs);
+    const timer = setTimeout(() => settle(() => reject(new BackgroundTimeoutError(timeoutMs))), timeoutMs);
+    const abort = (): void => settle(() => reject(new DOMException('请求已取消', 'AbortError')));
     const settle = (run: () => void): void => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       run();
     };
+    if (signal?.aborted) return abort();
+    signal?.addEventListener('abort', abort, { once: true });
     try {
       (chrome.runtime.sendMessage(message) as Promise<TranslateTextsResponse>).then(
         (response) => settle(() => resolve(response)),
@@ -349,6 +453,46 @@ function isResultItem(value: unknown): value is TranslateItemResult {
 const MALFORMED_RESPONSE = '翻译响应格式不正确，请重试';
 
 /**
+ * 段 id → 后台算出的缓存键（`buildCacheKey` 的结果，由响应带回）。
+ *
+ * 只为了一件事：**F1 判定回退时把那一条坏译文从缓存里删掉**（发 `CACHE_DELETE`）。
+ * 不删的后果是"这一段永久不翻"——后台那次调用在它自己看来是成功的，坏译文已经落盘，
+ * 下次命中同 key ⇒ 又回退 ⇒ 每一轮都白跑一次请求。
+ *
+ * 内容脚本**算不出**这个键（键里有引擎与配置指纹，那些字段刻意不在 `UiSettings` 投影里），
+ * 所以只能由后台把它当初算键的那一个值带回来，这里只当不透明字符串转发。
+ */
+const cacheKeys = new Map<string, string>();
+/** 删缓存失败的累计次数（只进诊断读数，不影响任何路径）。 */
+let cacheDeleteFailures = 0;
+
+/**
+ * 发一条**不需要回音**的消息（只用于 `CACHE_DELETE` 这类清理动作）。
+ *
+ * 与 `sendToBackground` 分开是刻意的：那条有超时预算、失败要进失败态（一次翻译请求
+ * 没回音 = 用户拿不到译文）。删缓存反过来——失败的最坏结果只是那条坏译文再活一个 TTL，
+ * 为一个清理动作挂超时、重试、失败态，是把"清理"升级成"又一次可能失败的翻译"。
+ * 所以这里**不等待、不重试、不抛错**，只把失败累计进诊断读数。
+ */
+function postToBackground(message: unknown): void {
+  try {
+    void Promise.resolve(chrome.runtime.sendMessage(message)).catch(() => {
+      cacheDeleteFailures += 1;
+    });
+  } catch {
+    // `sendMessage` 自己抛（扩展上下文已失效）：与异步失败同一条口径，只记数。
+    cacheDeleteFailures += 1;
+  }
+}
+
+/** F1 判定回退 → 把这一段的缓存条目删掉（找不到 key 就什么都不做）。 */
+function dropCacheForSegment(segmentId: string): void {
+  const key = cacheKeys.get(segmentId);
+  if (key === undefined) return;
+  postToBackground({ type: MSG.CACHE_DELETE, payload: { key } });
+}
+
+/**
  * 落地一批条目级结果。
  *
  * 失败条目一律标注错误文案，重试按钮按 `isRetryable` 决定——只有 `RETRYABLE_CODES`
@@ -373,7 +517,12 @@ function applyResults(batch: TextSegment[], results: unknown): PageNotice | null
 
   // 按 id 建立索引再逐条对应：坏形状的条目被丢掉之后下标会错位，`id` 才是唯一的身份。
   const byId = new Map<string, TranslateItemResult>();
-  for (const result of results) if (isResultItem(result)) byId.set(result.id, result);
+  for (const result of results) {
+    if (!isResultItem(result)) continue;
+    byId.set(result.id, result);
+    // 后台带回的缓存键：等这一段真被判回退时用来删掉那条坏译文（见 cacheKeys 的注释）。
+    if (result.cacheKey !== undefined) cacheKeys.set(result.id, result.cacheKey);
+  }
 
   const failures = new Map<string, TranslateItemResult>();
   // 有没有哪一段**根本没拿到结果**（形状不符被丢掉，或后台漏了这一条）。
@@ -440,15 +589,52 @@ function failSegment(segmentId: string, message: string, canRetry = true): void 
   }
 }
 
+function cancelled(owner: PageSession, response?: TranslateTextsResponse, raw?: unknown): boolean {
+  if (owner !== session) return true;
+  if (owner.href !== location.href) {
+    resetNavigation();
+    return true;
+  }
+  const aborted = response?.ok
+    ? Array.isArray(response.results) && response.results.some((item) => item?.code === 'ABORTED')
+    : response?.code === 'ABORTED' || (raw as { name?: unknown } | null)?.name === 'AbortError';
+  if (aborted) restorePage();
+  return aborted;
+}
+
 async function translatePage(): Promise<void> {
   if (running) return;
   // 已经翻译过就不重复翻译；要重来请先还原（避免插入两份译文）。
   if (renderer) return;
+  // 手动翻译会把排程中的自动翻译作废：用户已经在做了，几秒后再补一次是多余的
+  // （而且那一轮的 `running` 守卫会把它挡掉，留着只是让定时器白跑一趟）。
+  cancelAutoTranslate();
+  // 惰性化（T2）：整页翻译本身也是一次真实手势（Alt+W / 右键菜单 / 弹窗按钮）。
+  // `activateFeatures()` 幂等——已经武装过（比如弹窗先问过 `GET_PAGE_STATE`）就什么都不做。
+  activateFeatures();
 
   // 认领这一轮的身份，并**同步**占住 running：下一个触发（同一轮宏任务里的连按）
   // 会在这里被拦住。generation 只被 restorePage 与下一轮推进，所以是"我这一轮"的凭据。
   const mine = ++generation;
   running = true;
+  watchNavigation();
+  const owner = createPageSession();
+  session = owner;
+  try {
+    await startPage(owner, mine);
+  } catch (raw) {
+    if (cancelled(owner, undefined, raw)) return;
+    restorePage();
+    throw raw;
+  } finally {
+    if (owner === session) {
+      running = false;
+      if (renderer === null) cancelSession();
+    }
+  }
+}
+
+async function startPage(owner: PageSession, mine: number): Promise<void> {
 
   // **用投影**（`loadUiSettings`），不是完整设置。要把话说准：这是**类型级**的边界，
   // 不是内存级隔离——`loadUiSettings` 内部仍会把**整份设置（含 apiKey）**反序列化出来
@@ -461,11 +647,11 @@ async function translatePage(): Promise<void> {
   // maxSegmentsPerBatch / siteRules 全在投影里（siteRules 供下面那道「永不翻译」闸用）。
   const settings: UiSettings = await loadUiSettings();
   // 等待设置读取期间可能已经被还原/被接管：安静退出，不碰任何状态。
-  if (mine !== generation) return;
+  if (cancelled(owner)) return;
 
   // 站点规则：命中「永不翻译」时不采集、不发任何请求（规格 2026-09-18 §5）。
   //
-  // **只拦这一处就够**：三个整页翻译入口都汇到本函数——Alt+T 与弹窗主按钮发 `TOGGLE_PAGE`、
+  // **只拦这一处就够**：三个整页翻译入口都汇到本函数——Alt+W 与弹窗主按钮发 `TOGGLE_PAGE`、
   // 右键菜单发 `TRANSLATE_PAGE`，前两者的未翻译分支与后者都落到 `runTranslate()` → 这里。
   // 反过来，把闸挂到消息层那个 `if (type === MSG.TRANSLATE_PAGE)` 分支上就只盖住三分之一
   // （另两个入口照样翻——而它们恰好占了三个入口里的两个）。这条落点之争有读数：
@@ -482,27 +668,71 @@ async function translatePage(): Promise<void> {
   //   而且**连"解除规则再翻一次"都救不回来**——下一轮采到 0 段，页面被这个判断判了死刑，
   //   用户只剩一句提示和一堆隐形标记（"守卫已收回"那条用例在这里也是红的）。
   //
-  // `running = false` **不能省**：这一轮已经认领过守卫（上面 running = true），提前 return
-  // 不复位就是"第二次按 Alt+T 静默什么都不发生"那个 bug 的复发——用户解除规则后再也翻不动了，
-  // 而且没有任何提示（变异验证：删掉这行，只有「守卫已收回」那条用例红）。
-  // 世代号这里不用管：从上一个守卫到这里没有 await，我仍然是当前世代。能推进它的两条路都
-  // 够不着这里——`restorePage()` 只能由消息处理触发，另一条就是本函数自己的入口
-  // `const mine = ++generation`，而它被上面那句 `running = true` 挡在门外。
   if (isNeverTranslate(settings.siteRules, location.hostname)) {
-    running = false;
-    toast('此站已设为「永不翻译」，可在扩展弹窗里解除');
+    notify('此站已设为「永不翻译」，可在扩展弹窗里解除');
     return;
   }
 
   // 页面级假名判定：**采集之前**对整页文本扫这一次（见 pageKanaSnapshot 的注释），
   // 本轮整页与后续增量共用这份结果。
+  //
+  // **刻意不缩范围**：假名是"这一页是不是日文页面"的上下文，正文之外的导航里出现
+  // 假名同样是证据。缩到正文根里扫，日文站点的正文里恰好没有假名时整页纯汉字段落
+  // 又会被当成"已是中文"静默跳过——那正是这个判定存在的理由。
   const kanaOnPage = pageHasKana(document.body);
-  const collected = collectSegments(document.body, { targetLang: settings.targetLang, pageHasKana: kanaOnPage });
+  /**
+   * 「仅正文 / 整页」这一轮用哪一档：优先级为弹窗临时覆盖 > 站点规则
+   * （`content-only` / `full-page`）> 全局默认设置，判据在 `resolveEffectiveMainContentOnly`。
+   *
+   * **子帧里恒为整页**：`pickMainRoot` 判的是"这个文档的正文在哪"，而 iframe 里根本没有
+   * "正文"这个概念——一个 300×250 的挂件、一段嵌入的视频页、一个广告位，选根只会把
+   * 本来就不多的内容再选掉一半。理由与 `IS_SUBFRAME` 同源。
+   *
+   * 判据**只在这里读一次**：本轮之后 pageSnapshot / pageRoot 才是唯一来源
+   * （增量轮与诊断都读它们，谁也不许再读设置或覆盖）。
+   */
+  const siteScope = IS_SUBFRAME ? null : resolveSiteScope(settings.siteRules, location.hostname);
+  const mainContentOnly = IS_SUBFRAME
+    ? false
+    : resolveEffectiveMainContentOnly(
+        settings.siteRules,
+        location.hostname,
+        settings.mainContentOnly,
+        pageScopeOverride,
+      );
+  let root: Element | null = null;
+  let rootReason: string;
+  if (mainContentOnly) {
+    // 选根失败/判不出来时 `pickMainRoot` 自己退回 `body`（保守优先，见 core/main-content.ts）。
+    // 关掉开关时**一次都不调用**——验收 8 钉的就是这条（整页模式必须与 T4 之前逐字相同）。
+    const picked = pickMainRoot(document);
+    root = picked.root;
+    rootReason = picked.reason;
+  } else {
+    // 关掉开关时的理由只说根本身（"整页"三个字由诊断那行的 `mainContentOnly=false` 负责，
+    // 两句都说就等于同一件事写两遍）。这一支**刻意不写在分支之外**：那样无论开关在哪一档
+    // 都会读一次整页文本（`pickMainRoot` 之外的第二处全场扫描）。
+    rootReason = `body · text ${String(document.body.textContent?.length ?? 0)}`;
+  }
+  // 范围来源说明：只有"由弹窗临时切换"或"由站点规则决定"时才追加，供诊断展示。
+  if (!IS_SUBFRAME) {
+    if (pageScopeOverride !== null) rootReason += ' · 本页临时切换';
+    else if (siteScope !== null) rootReason += ` · 站点规则 ${siteScope ? 'content-only' : 'full-page'}`;
+  }
+  // 行内 token 开关：设置项 `inlineTokenEnabled`（默认 true）。关掉 = 逐字回到 v0.1.0 的
+  // 送翻文本（句子里的 `<code>` 整块不进段）。本轮整页与后续增量共用这一份快照。
+  //
+  // `scope` 只换根、不改任何判据（见 ExtractorOptions.scope）：隐藏判定、噪声闸、假名判定、
+  // token 分词、`data-jy-*` 副作用逐字相同，唯一变量是"从哪儿开始扫"。
+  const collected = collectSegments(document.body, {
+    targetLang: settings.targetLang,
+    pageHasKana: kanaOnPage,
+    inlineTokenEnabled: settings.inlineTokenEnabled,
+    skipPageChrome: settings.skipPageChrome,
+    scope: root ?? undefined,
+  });
   if (collected.length === 0) {
-    // 这里到认领之间没有 await，所以自己一定还是当前世代（generation 只能被下一轮
-    // 翻译或还原推进，而两者都跑不到这里），守卫直接收回即可。
-    running = false;
-    toast('没有找到需要翻译的内容');
+    notify('没有找到需要翻译的内容');
     return;
   }
 
@@ -510,40 +740,59 @@ async function translatePage(): Promise<void> {
   // 增量层的唯一设置来源：此后新内容一律沿用这份快照（见 translateIncremental）。
   pageSnapshot = settings;
   pageKanaSnapshot = kanaOnPage;
+  // 正文根与它的读数：增量轮（`currentScanOptions`）与诊断读的是这一份，
+  // 不是重新选一次——同一个页面两次选根必须给出同一个答案，否则"为什么只翻了半截"无从查起。
+  pageRoot = root;
+  pageMainContent = { enabled: mainContentOnly, reason: rootReason };
   finished.clear();
   failedIds.clear();
   segments = collected;
-  renderer = new DomRenderer(document, settings.displayMode, (segmentId) => void retrySegment(segmentId));
-  // 本轮的页面级提示账本：批次只往里 record，收尾统一弹**优先级最高**的一条。
-  const pageErrors = createNoticeTracker();
-
-  // 一轮开始先把所有段标成**排队中**：并发只有 3，绝大多数段此刻确实还没发出去。
-  // 等它们的批次进池时再由 `startFetching` 升级成「翻译中…」——"在推进"与"在排队"
-  // 必须在页面上看得出区别（真机读数：被节流的后台标签页里两者长得一模一样）。
-  for (const segment of segments) renderer.mount(segment, 'queued');
-  // 宿主挂完才 enable：首轮挂载不是"页面变动"；种子把首轮已翻译的段落（含不打标记的
-  // 松散文本段）交给增量的「已处理」账本，重扫混合容器时才不会二次插宿主。
+  renderer = new DomRenderer(
+    document,
+    settings.displayMode,
+    (segmentId) => void retrySegment(segmentId),
+    // 第 4 参：F1 判定回退时把这一段的缓存条目删掉（见 dropCacheForSegment）。
+    dropCacheForSegment,
+  );
+  const throttle = createThrottle(settings.concurrency);
+  const viewport = createViewportQueue(async items => {
+    if (cancelled(owner)) return;
+    owner.rounds++;
+    try {
+      await translateRound(owner, mine, settings, items, throttle);
+    } catch (raw) {
+      if (cancelled(owner, undefined, raw)) return;
+      restorePage();
+      notify(describeTransportError(raw));
+    } finally {
+      owner.rounds--;
+    }
+  }, owner.controller.signal);
+  owner.viewport = viewport;
   incremental.enable(segments);
+  await viewport.add(segments);
+}
 
-  const textSegments: TextSegment[] = segments.map((s) => ({ id: s.id, text: s.text, order: s.order }));
-  /**
-   * **页内文本去重**（分批之前）：同一页面里字面相同的段落归并成一个请求单元。
-   *
-   * 调度器（`background/scheduler.ts`）只在**单批内**按文本去重，而批次之间互相看不见：
-   * 导航/页脚/"Learn more"这类重复文本按 12 段一批切到 5 个批次上，仍会重发 5 次
-   * （实测 apple.com 首页「Store」出现 59 次）。并发在飞时后面的批次也看不到前面批次
-   * 正在飞的请求，缓存来不及救。归并放到内容脚本这一层，因为它看得见**整页**。
-   *
-   * 省下的只是请求，不是段落：渲染、失败态、重试与 `finished`/`failedIds` 计数都
-   * 按段算（结果摊回给组内每一段，见 `expandBatch` / `expandResults`）；重试走
-   * `retrySegment` 的单段链路，**不**连带重译同文本的其他段。
-   * 缓存粒度不受影响（缓存 key 本来就按文本算，见 scheduler 的 uniqueTexts 注释）。
-   * 增量翻译路径有意不做这套——它有 (容器, 文本) 账本与单轮上限，另成体系。
-   */
+async function translateRound(
+  owner: PageSession, mine: number, settings: UiSettings, items: ExtractedSegment[], throttle: Throttle,
+): Promise<void> {
+  const current = renderer!;
+  const viewport = owner.viewport!;
+  const pageTitle = currentPageTitle();
+  const pageErrors = createNoticeTracker();
+  for (const item of items) current.mountDeferred(item, 'queued');
+  const textSegments: TextSegment[] = items.map((s) => ({
+    id: s.id,
+    text: s.text,
+    order: s.order,
+    tokenSignature: tokenSignature(s.tokens),
+  }));
+  // 每轮按文本和 token 指纹去重，缓存仍按完整配置跨轮复用。
   const membersByText = new Map<string, TextSegment[]>();
   for (const segment of textSegments) {
-    const group = membersByText.get(segment.text);
-    if (group === undefined) membersByText.set(segment.text, [segment]);
+    const key = `${segment.text}\u0000${segment.tokenSignature ?? ''}`;
+    const group = membersByText.get(key);
+    if (group === undefined) membersByText.set(key, [segment]);
     else group.push(segment);
   }
   /** 代表段 id → 同文本的全部段（含代表段自己）。代表段取每组**首次出现**的那一段。 */
@@ -587,13 +836,8 @@ async function translatePage(): Promise<void> {
    * 只有一批时不显示进度条：那一条落地整轮就结束了，浮层闪一下只是噪音。
    * 进度条是给"几百段、要跑几十秒"那种页面准备的。
    */
-  const tracksProgress = batches.length > 1;
-  if (tracksProgress) reportProgress();
-  /**
-   * 本轮的限流降并发阀。作用域就是这一轮的池（不是全局、也不是按引擎 id）：
-   * 一轮只用一个档案，429 是按档案计的。跨标签页/跨轮不共享，理由见 `throttle.ts` 文件头。
-   */
-  const throttle = createThrottle(settings.concurrency);
+  const tracksProgress = batches.length > 1 && !IS_SUBFRAME;
+  const progress = tracksProgress ? createRoundProgress(document, items.length) : null;
 
   /**
    * 轮末补译的名单（限流失败的代表段）与收集开关。
@@ -606,8 +850,6 @@ async function translatePage(): Promise<void> {
    *
    * **最多补一遍**（开关在补译之前关掉）：供应商持续限流时，"补完还是 429"就该停在失败态
    * 给用户「重试」按钮——否则轮末会无限补译，页面永远收不了尾。
-   * 增量轮**故意不走这条路**：它每轮只有页面新长出来的那几段，用户随时能自己点「重试」，
-   * 再叠一层自动补译就成了"没人要求时反复重发同一批文本"。
    */
   const rateLimitedReps: TextSegment[] = [];
   let collectingRateLimited = true;
@@ -629,15 +871,30 @@ async function translatePage(): Promise<void> {
   const batchTask = (batch: TextSegment[]): (() => Promise<void>) => async () => {
     // 被接管的那一轮不再动页面：此时 renderer / finished / failedIds 都已经属于
     // 下一代，落笔只会把新的一轮搅乱（比如把新宿主标成失败）。
-    if (mine !== generation) return;
-
-    // 整个任务体都在 try/catch 里（不只是 sendMessage）：`core/pool.ts` 的契约是
-    // "调用方负责在任务内部捕获"——任何意外异常逃出去都会 reject 掉 runPool，
-    // 于是收尾那句 toast 被跳过、
-    // running 也在 finally 里被收走，页面就永久留在"翻译中…"（renderer 守卫还在，
-    // 用户连重试都点不动）。这里统一收敛成**本批**的失败态。
-    // 本批的代表段摊回的全集：请求只发 `batch`（去重后的代表段），**落地**按全集逐段算。
+    if (cancelled(owner)) return;
+    // 同文组每段只能领取一次（取消或已领取的段不再重复发送）；重新挑代表。
+    if (collectingRateLimited) {
+      const visible: TextSegment[] = [];
+      for (const rep of batch) {
+        const group = membersByRepId.get(rep.id)!;
+        const live = group.filter(item => viewport.claim(item.id));
+        progress?.skip(group.length - live.length);
+        if (!live.length) continue;
+        membersByRepId.set(live[0].id, live);
+        visible.push(live[0]);
+      }
+      batch = visible;
+      if (!batch.length) return;
+    }
     const fullBatch = expandBatch(batch);
+    const unresolved = () => fullBatch.filter(item => !finished.has(item.id));
+    for (const rep of batch) {
+      owner.hits.set(rep.id, hit => {
+        const group = membersByRepId.get(rep.id)!;
+        applyResults(group, expandResults([hit]));
+        progress?.update(group, finished, failedIds);
+      });
+    }
     /**
      * 第几次尝试。标签页被冻结时看门狗会重发这一批，于是**两次尝试可能都会回来**；
      * 只有最后一次被承认，先前那次的响应直接丢弃（否则同一段会被渲染两次，
@@ -649,8 +906,10 @@ async function translatePage(): Promise<void> {
      * 是永远不会兑现的僵尸，等它就等于让整轮 `runPool` 被一批死请求拖住
      * （表现正是"译文都出来了，但弹窗的进度永远不到 100%"）。
      */
-    let settleBatch: () => void = () => {};
-    const batchSettled = new Promise<void>((resolve) => {
+    let rejectBatch!: (error: unknown) => void;
+    let settleBatch!: () => void;
+    const batchSettled = new Promise<void>((resolve, reject) => {
+      rejectBatch = reject;
       settleBatch = resolve;
     });
 
@@ -663,10 +922,11 @@ async function translatePage(): Promise<void> {
         response = await sendToBackground({
           type: MSG.TRANSLATE_TEXTS,
           payload: {
-            items: batch.map((segment) => ({ id: segment.id, text: segment.text })),
+            items: batch.map((segment) => ({ id: segment.id, text: segment.text, tokenSignature: segment.tokenSignature ?? '' })),
             targetLang: settings.targetLang,
+            ...(pageTitle === undefined ? {} : { pageTitle }),
           },
-        });
+        }, owner);
       } catch (raw) {
         // SW 被回收、扩展刚更新过时 sendMessage 会抛（"Receiving end does not exist"）；
         // SW 中途被回收时更常见的是**永不兑现**，由 `sendToBackground` 的超时收敛。
@@ -681,7 +941,7 @@ async function translatePage(): Promise<void> {
         }
         // 已经有更新的尝试在飞：收尾交给它。这里抢着 settle 会把这一批提前摘掉。
         if (attempt !== mine2) return;
-        failBatch(fullBatch, describeTransportError(raw));
+        if (!cancelled(owner, undefined, raw)) failBatch(unresolved(), describeTransportError(raw));
         settleBatch();
         return;
       }
@@ -692,7 +952,7 @@ async function translatePage(): Promise<void> {
         return;
       }
       if (attempt !== mine2) return;
-      settleBatch();
+      if (cancelled(owner, response)) return settleBatch();
       /**
        * 限流信号有两个形状：整条失败（`ok:false` + code）与条目级失败
        * （`ok:true` + 某条 `code:'RATE_LIMIT'`），两个都要认，否则最常见的那一种
@@ -709,36 +969,39 @@ async function translatePage(): Promise<void> {
       // 见 `sameCodeFailureMessage`：整批同码时只攒一句提示，且不挂重试按钮。
       if (!response.ok) {
         pageErrors.record({ code: response.code, message: describeError(response) });
-        failBatch(fullBatch, response.message);
-        return;
+        failBatch(unresolved(), response.message);
+        return settleBatch();
       }
       // `applyResults` 自己校验响应形状：形状不符时整批进失败态，不抛异常。
       // 响应按代表段的 id 回来，先摊回全集再落地（逐段渲染/计数，见上方去重注释）。
-      const notice = applyResults(fullBatch, expandResults(response.results));
+      const notice = applyResults(unresolved(), expandResults(response.results));
       if (notice !== null) pageErrors.record(notice);
+      settleBatch();
     };
 
     const ticket = freezeWatch.add(() => {
+      if (cancelled(owner)) return;
       // 先如实标注（走的是既有的失败态，重发成功后会被正常译文覆盖），再重发。
-      failBatch(fullBatch, '页面曾被浏览器挂起，本批已重发');
+      failBatch(unresolved(), '页面曾被浏览器挂起，本批已重发');
       // 与「重试」按钮同一条口径（见 `retrySegment` 里那句 `failedIds.delete`）：
       // 重发一开始就把刚记下的失败收回，否则成功后这一段会同时算进 done 与 failed，
       // 状态面板报出的结论数会比段落数还多。
       for (const segment of fullBatch) failedIds.delete(segment.id);
-      void runOnce();
-    });
+      void runOnce().catch(rejectBatch);
+    }, owner.controller.signal);
     try {
-      void runOnce();
+      void runOnce().catch(rejectBatch);
       await batchSettled;
-      if (tracksProgress && mine === generation) reportProgress();
+      if (mine === generation) progress?.update(fullBatch, finished, failedIds);
     } catch (raw) {
       // 兜底：整批进失败态（可重试）——绝不静默失败。逐条挂的是"本批没法处理"这句
       // 稳定文案（异常原文可能很长/含内部细节），原始原因只进页面级提示。
       const detail = raw instanceof Error ? raw.message : String(raw);
       if (mine !== generation) return;
       pageErrors.record({ code: undefined, message: `翻译失败：${detail}` });
-      failBatch(fullBatch, MALFORMED_RESPONSE);
+      failBatch(unresolved(), MALFORMED_RESPONSE);
     } finally {
+      for (const item of batch) owner.hits.delete(item.id);
       freezeWatch.remove(ticket);
     }
   };
@@ -749,24 +1012,19 @@ async function translatePage(): Promise<void> {
       list.map(batchTask),
       // 动态上限：撞 429 时 `throttle` 会把它压下来，之后阶梯回升（见 throttle.ts）。
       throttle,
+      owner.controller.signal,
     );
   };
 
-  try {
-    await runThrough(batches);
-    // —— 轮末补译：只此一遍。名单先清空再跑，开关也先关掉，所以这一遍里再撞 429
-    //    只会把段留在失败态（带「重试」按钮），不会攒出第三遍。
-    const pending = rateLimitedReps.splice(0);
-    collectingRateLimited = false;
-    if (pending.length > 0 && mine === generation) {
-      await runThrough(
-        planBatches(pending, { maxBatchChars: settings.maxBatchChars, maxSegmentsPerBatch: settings.maxSegmentsPerBatch }),
-      );
-    }
-  } finally {
-    // 只有自己仍是当前世代时才收回守卫：被接管的那一轮在飞完时不能把**新的一轮**
-    // 的 running 清掉——那会让新的一轮在飞时又放进来第三个触发（多挂一份宿主）。
-    if (mine === generation) running = false;
+  await runThrough(batches);
+  // —— 轮末补译：只此一遍。名单先清空再跑，开关也先关掉，所以这一遍里再撞 429
+  //    只会把段留在失败态（带「重试」按钮），不会攒出第三遍。
+  const pending = rateLimitedReps.splice(0);
+  collectingRateLimited = false;
+  if (pending.length > 0 && mine === generation) {
+    await runThrough(
+      planBatches(pending, { maxBatchChars: settings.maxBatchChars, maxSegmentsPerBatch: settings.maxSegmentsPerBatch }),
+    );
   }
 
   // 一轮的收尾同样只能由当前世代做：还原已经把页面清干净了，就别再弹上一代的错误。
@@ -777,12 +1035,14 @@ async function translatePage(): Promise<void> {
   // 弹账本里**优先级最高**的那条（`pickNotice`），不是最后写入的那条：AUTH 不该被
   // 后到的网络抖动顶掉——那是最需要用户去设置页处理的一条。
   const pageNotice = pageErrors.peek();
-  if (pageNotice !== null) toast(pageNotice.message);
+  if (pageNotice !== null) notify(pageNotice.message);
   // 一轮结束就撤掉进度条：它说的是"这一轮还剩多少"，轮结束了留着就是句过期的话。
   if (tracksProgress) clearProgress(document);
 }
 
 async function retrySegment(segmentId: string): Promise<void> {
+  const owner = session;
+  if (!owner || cancelled(owner)) return;
   const segment = segments.find((s) => s.id === segmentId);
   if (!segment) return;
   /**
@@ -797,6 +1057,7 @@ async function retrySegment(segmentId: string): Promise<void> {
    *   每条消息现读一次设置（`tests/background/service-worker.test.ts` 钉着这条分工）。
    */
   const targetLang = pageSnapshot?.targetLang;
+  const pageTitle = currentPageTitle();
 
   failedIds.delete(segmentId);
   renderer?.mount(segment, 'pending');
@@ -805,19 +1066,25 @@ async function retrySegment(segmentId: string): Promise<void> {
   try {
     response = await sendToBackground({
       type: MSG.TRANSLATE_TEXTS,
-      payload: { items: [{ id: segment.id, text: segment.text }], targetLang },
-    });
+      payload: {
+        items: [{ id: segment.id, text: segment.text, tokenSignature: tokenSignature(segment.tokens) }],
+        targetLang,
+        ...(pageTitle === undefined ? {} : { pageTitle }),
+      },
+    }, owner);
   } catch (raw) {
+    if (cancelled(owner, undefined, raw)) return;
     failedIds.add(segmentId);
     // 超时可能发生在用户点击重试之后：同样如实说明，而不是把页面吊在「翻译中…」。
     renderer?.fail(segment.id, describeTransportError(raw));
     return;
   }
 
+  if (cancelled(owner, response)) return;
   if (!response.ok) {
     failedIds.add(segmentId);
     renderer?.fail(segment.id, response.message);
-    toast(describeError(response));
+    notify(describeError(response));
     return;
   }
 
@@ -840,91 +1107,13 @@ async function retrySegment(segmentId: string): Promise<void> {
   renderer?.fail(segment.id, result.message ?? '翻译失败', isRetryable(result.code));
 }
 
-/**
- * 增量翻译的落地函数：把新采到的段落送进**现有**链路（planBatches + runPool +
- * sendToBackground + applyResults），不另起炉灶。观察者（observer.ts）保证调用时机：
- *
- * - 它在本轮**已翻译**时才会调到这里；
- * - **不参与世代号（generation）守卫**——增量轮不该把 `running` 卡住（整页那一轮早就
- *   跑完了，还原→再翻译要随时能进来），它判断"这一轮还算不算数"的依据是 renderer
- *   的身份：还原会置空它、重新翻译会换一个，在飞的批次在每个 await 后核对身份，
- *   对不上就安静丢弃（宿主已经随旧 renderer 一起被还原摘掉，写它们只会往新页面里乱插）。
- *
- * 对 observer 的两条契约见 `IncrementalDeps.translate`：挂载全部同步发生在第一个
- * await 之前；promise 永远 resolve。逐段失败沿用现有失败态与重试按钮——不静默。
- */
-async function translateIncremental(newSegments: ExtractedSegment[]): Promise<void> {
-  const current = renderer;
-  const snapshot = pageSnapshot;
-  if (current === null || snapshot === null) return;
-
-  // 状态面板把新段落纳入总量：retrySegment 也靠这一步查得到它们（重试按钮沿用）。
-  for (const segment of newSegments) segments.push(segment);
-  // —— 同步写入区（observer 的 disconnect 窗口）：挂排队中的宿主（与整页同一套两态口径，
-  //    批次进池时由 `startFetching` 升级）。
-  for (const segment of newSegments) current.mount(segment, 'queued');
-
-  const batches = planBatches(
-    newSegments.map((segment) => ({ id: segment.id, text: segment.text, order: segment.order })),
-    { maxBatchChars: snapshot.maxBatchChars, maxSegmentsPerBatch: snapshot.maxSegmentsPerBatch },
-  );
-  // 与整页共用同一套判择逻辑（同一个 `createNoticeTracker` + `pickNotice`），
-  // 不再两处各写一份覆盖规则。
-  const pageErrors = createNoticeTracker();
-  const incrementalThrottle = createThrottle(snapshot.concurrency);
-  await runPool(
-    batches.map((batch) => async () => {
-      try {
-        // 与整页同一套两态口径：进池了才从「排队中…」升级成「翻译中…」。
-        current.startFetching(batch.map((segment) => segment.id));
-        let response: TranslateTextsResponse;
-        try {
-          response = await sendToBackground({
-            type: MSG.TRANSLATE_TEXTS,
-            payload: {
-              items: batch.map((segment) => ({ id: segment.id, text: segment.text })),
-              targetLang: snapshot.targetLang,
-            },
-          });
-        } catch (raw) {
-          if (renderer !== current) return; // 页面已还原/已换代：这批作废。
-          failBatch(batch, describeTransportError(raw));
-          return;
-        }
-        if (renderer !== current) return;
-        if (!response.ok) {
-          pageErrors.record({ code: response.code, message: describeError(response) });
-          failBatch(batch, response.message);
-          if (isRateLimited(response)) incrementalThrottle.penalize();
-          else incrementalThrottle.succeeded();
-          return;
-        }
-        const resultNotice = applyResults(batch, response.results);
-        if (resultNotice !== null) pageErrors.record(resultNotice);
-        if (isRateLimited(response)) incrementalThrottle.penalize();
-        else incrementalThrottle.succeeded();
-      } catch {
-        if (renderer !== current) return;
-        failBatch(batch, MALFORMED_RESPONSE);
-      }
-    }),
-    // 增量也有自己的阀：它同样是这一页在飞的请求，被限流时一样该停下来。
-    // 与整页各自独立（跨轮不共享），见 throttle.ts 文件头。
-    incrementalThrottle,
-  );
-
-  // 整批同码的页面级提示照常浮出（规格 §8：绝不静默失败）；页面已经还原就不再打扰。
-  const pageNotice = pageErrors.peek();
-  if (pageNotice !== null && renderer === current) toast(pageNotice.message);
+// 增量只登记候选段，首轮与后续滚动共用队列、限流阀和取消信号。
+async function translateIncremental(items: ExtractedSegment[]): Promise<void> {
+  if (!session?.viewport || cancelled(session)) return;
+  segments.push(...items);
+  await session.viewport.add(items);
 }
 
-/**
- * 增量翻译观察者。生命周期跟着页面翻译状态走：
- * - `translatePage` 把首轮宿主挂完**之后** enable（我们自己的首轮挂载不产生变动记录，
- *   而整页请求在飞时页面新长出来的内容正常进防抖队列）；
- * - `restorePage` 第一件事就是 disable（还原本身就是一场 childList 洪水，
- *   绝不能进增量队列；在飞的增量批次由 renderer 身份守卫丢弃）。
- */
 const incremental = createIncrementalObserver({
   scanOptions: currentScanOptions,
   isTranslated: () => renderer !== null,
@@ -939,7 +1128,21 @@ const incremental = createIncrementalObserver({
  */
 function currentScanOptions(): ExtractorOptions | null {
   if (pageSnapshot === null) return null;
-  return { targetLang: pageSnapshot.targetLang, pageHasKana: pageKanaSnapshot };
+  return {
+    targetLang: pageSnapshot.targetLang,
+    pageHasKana: pageKanaSnapshot,
+    inlineTokenEnabled: pageSnapshot.inlineTokenEnabled,
+    skipPageChrome: pageSnapshot.skipPageChrome,
+    /**
+     * 正文根（T4）：**增量轮与整页同一范围**。
+     *
+     * 不带它的后果是"只翻正文"只管第一轮：翻译之后长出来的评论区、导航、相关阅读
+     * 会一条不落地被翻出来，开关在用户眼里就是坏的。带上之后增量轮扫的是同一个
+     * 正文容器的子树——它自己新增的段落照常采（observer 喂进来的是新增节点，
+     * `collectSegmentsWithin` 只在节点落在 root 之外时才被缩窄回去）。
+     */
+    ...(pageRoot === null ? {} : { scope: pageRoot }),
+  };
 }
 
 /**
@@ -948,29 +1151,37 @@ function currentScanOptions(): ExtractorOptions | null {
  * 与翻译开关无关地常驻——它**只在 Alt+Shift+点击时**工作，其余时候一个回调都不跑
  * （见 `diagnose.ts` 的 `installDiagnose`）。未翻译的页面上也照样能用：那正是要
  * 区分"压根没进采集"与"采了但没翻"的场景。
+ *
+ * **子帧里不装**：诊断是页面级工具（它读的是本页的采集读数），而一个 iframe 里的
+ * 点击本来就该由主帧那套工具回答"为什么这块没翻"——子帧再弹一个气泡只会盖住内容。
  */
-installDiagnose({ scanOptions: currentScanOptions, stats: () => incremental.stats() });
+if (!IS_SUBFRAME) {
+  installDiagnose({
+    scanOptions: currentScanOptions,
+    // T4：正文识别的读数（开关 + 选根理由）。读的是本轮那一份，不是现选一次——
+    // 诊断必须复述"采集那一刻真用了哪个根"，现选会得到另一个答案。
+    mainContent: () => pageMainContent,
+    stats: () => incremental.stats(),
+    // 占位符回退计数：页面没在翻译状态时（renderer 为 null）就是 0，不编一个数填进去。
+    tokenFallback: () => renderer?.tokenFallback ?? 0,
+    // 删缓存失败的累计次数（F1 回退时发的 `CACHE_DELETE` 没送达）。清理动作失败不算故障，
+    // 但它要有地方看得见：全部失败 = 那些回退段的坏译文还活在缓存里。
+    cacheDeleteFailed: () => cacheDeleteFailures,
+  });
+}
 
-/**
- * 悬停/划词的翻译入口：仍是"一条正常的 `TRANSLATE_TEXTS` 请求"，走后台——
- * 缓存、引擎选择、重试、超时全在 `background/scheduler.ts` 那一份实现里，这里不另起炉灶。
- * `targetLang` 故意**不传**：后台会用它当场读到的设置（永远比内容脚本手里的新鲜）。
- */
-async function translateInline(text: string): Promise<InlineTranslation> {
-  let response: TranslateTextsResponse;
-  try {
-    response = await sendToBackground({
-      type: MSG.TRANSLATE_TEXTS,
-      payload: { items: [{ id: 'jy-inline', text }] },
-    });
-  } catch (raw) {
-    return { ok: false, message: describeTransportError(raw) };
-  }
-  if (!response.ok) return { ok: false, message: describeError(response) };
-  const [result] = Array.isArray(response.results) ? response.results.filter(isResultItem) : [];
-  if (result === undefined) return { ok: false, message: MALFORMED_RESPONSE };
-  if (result.text !== null) return { ok: true, text: result.text };
-  return { ok: false, message: result.message ?? '翻译失败' };
+function currentPageTitle(): string | undefined {
+  return sanitizePageTitle(document.title);
+}
+
+async function translateInline(text: string, options?: InlineOptions): Promise<InlineTranslation> {
+  watchNavigation();
+  const pageTitle = sanitizePageTitle(options?.pageTitle ?? document.title);
+  const { pageTitle: _rawTitle, ...rest } = options ?? { signal: new AbortController().signal, onDelta: () => {} };
+  return streamInline(
+    text,
+    pageTitle === undefined ? rest : { ...rest, pageTitle },
+  );
 }
 
 // ------------------------------------------------------------------
@@ -1013,18 +1224,76 @@ export function applyFeatureSettings(next: FeatureSettings): void {
   else pair.selection.disable();
 }
 
-/** 启动时读一次设置（投影——类型级隔离，见 translatePage 处的注释：密钥会在读取瞬间
- *  经过本 isolated world 的堆，但拿不到字段、页面脚本也摸不到这里）。读不出来按默认值挂监听——
- *  翻译路径会另行报告设置损坏。 */
-function initFeatureSettings(): void {
+/**
+ * 惰性化（T2）：**武装**，而不是启动。
+ *
+ * 旧行为是模块顶层 `initFeatureSettings()` —— 无条件读一次设置（那一次会把**整份设置**、
+ * 含每个档案的 `apiKey` 反序列化出来），再 `hover.enable()` + `selection.enable()` 挂
+ * **6 个** capture 监听。配合全站 `content_scripts`，**每个站点每个标签页都要付这一次**，
+ * 哪怕用户从来不用悬停翻译、也从来不划词。
+ *
+ * 现在：模块加载只**挂两条**自摘的"第一次手势"监听，真正的读设置 + 建控制器推迟到
+ * 用户做了第一个真实手势之后。没手势 = 没读设置、没监听、没控制器。
+ *
+ * **为什么是两条而不是一条**：只听 `keydown` 的话，用户打开页面直接划词（全程没按 Shift、
+ * 也没点图标）时控制器还没建，"划词翻译"会静默失灵——那是把性能优化变成了功能回归。
+ *
+ * **为什么另一条是 `pointerdown` 而不是 `mouseup`**：划词的收尾动作确实是 mouseup，但
+ * 在 mouseup 上武装会**吞掉第一次划词**——监听是在这一次 mouseup 派发完之后才挂上的，
+ * 用户已经松手了，得再划一次才有气泡（实测：`mouseup` 版武装下 9 条接线用例全红，
+ * 形状正是"第一次划词什么都没发生"）。武装点必须**早于**收尾动作：按下即激活，
+ * 等松手时（几百毫秒之后）监听早已就位。`pointerdown` 顺带覆盖触屏与手写笔。
+ *
+ * 两条都是 `{ capture: true }` + 首次触发后**自摘**（连判定函数一起摘掉）。
+ */
+let activationArmed = false;
+
+function onFirstGesture(event: Event): void {
+  // 悬停翻译的前提是按住 Shift，所以只有 Shift 的 keydown 算"我要用悬停"；
+  // 其余按键（用户在搜索框里打字）不该为此读一次设置。
+  if (event.type === 'keydown' && (event as KeyboardEvent).key !== 'Shift') return;
+  activateFeatures();
+}
+
+/** 武装用的两条监听：Shift（悬停的前提）与按下（划词的起点，早于松手）。 */
+const ARMED_EVENTS = ['keydown', 'pointerdown'] as const;
+
+/**
+ * 读设置 + 建控制器，并摘掉武装监听（**幂等**：重复调用只有第一次生效）。
+ *
+ * 三个入口都走它：手势监听、弹窗/菜单消息（`ensureActivated`）、整页翻译。
+ * 读设置失败按默认值挂——翻译路径会另行报告设置损坏，这里不静默什么都不做。
+ */
+export function activateFeatures(): void {
+  if (activationArmed) return;
+  activationArmed = true;
+  for (const type of ARMED_EVENTS) window.removeEventListener(type, onFirstGesture, true);
   void loadUiSettings().then(
     (settings) => applyFeatureSettings(settings),
     () => applyFeatureSettings(DEFAULT_SETTINGS),
   );
 }
-initFeatureSettings();
+
+/** 模块加载时只做这一件事：武装。真正的工作等手势。 */
+export function armActivation(): void {
+  for (const type of ARMED_EVENTS) window.addEventListener(type, onFirstGesture, true);
+}
+
+// 子帧里**不武装**：悬停/划词是页面级手势，同一页每个 iframe 各挂两条捕获监听既浪费，
+// 也会让一次 Shift 在每个帧里各读一遍设置。子帧只负责"被要求时翻译自己那份文档"。
+if (!IS_SUBFRAME) armActivation();
+
+// 自动翻译：按设置排一次（判据见 `auto-translate.ts`）。与武装同理，只由主帧排程——
+// 子帧等主帧到点后扇出的明确动作。
+if (!IS_SUBFRAME) void scheduleAutoTranslate();
 
 function restorePage(): void {
+  generation += 1;
+  running = false;
+  cancelSession();
+  // 还原是一个明确的"别翻"信号：排程中的自动翻译必须一起作废，否则几秒后页面又自己
+  // 翻回来，用户会以为这个按钮坏了。
+  cancelAutoTranslate();
   // 增量观察者先停：restore 是一场 childList 洪水（摘宿主、搬回原文），
   // 断开必须在写之前；在飞的增量批次由 renderer 身份守卫丢弃（见 translateIncremental）。
   incremental.disable();
@@ -1033,22 +1302,155 @@ function restorePage(): void {
   segments = [];
   pageSnapshot = null;
   pageKanaSnapshot = false;
+  // 正文根与它的读数跟着本轮一起收回（下轮重新选）。
+  // `pageScopeOverride` **故意不清**：用户刚切成「整页」，还原一次就被拨回去等于白切。
+  pageRoot = null;
+  pageMainContent = { enabled: DEFAULT_SETTINGS.mainContentOnly, reason: '本轮未开始（页面还没翻译过）' };
   finished.clear();
   failedIds.clear();
+  // 缓存键是本轮的账本（段 id 每轮重新生成），还原之后留着就是一堆指向旧段的死键。
+  cacheKeys.clear();
   // 还原是"都给我撤掉"，进度条也算其中之一：留着它会显示一个已经不存在的轮次。
   clearProgress(document);
-  // 页面级提示账本是每一轮的局部状态（见 translatePage 的 createNoticeTracker），
-  // 还原推进了世代号，在飞那一轮的收尾 toast 本来就被守卫拦下，这里无需再清什么。
+  document.querySelector('#jy-toast[data-jy-root]')?.remove();
   // 还原是一个明确的"都给我撤掉"信号：浮层气泡关掉、悬停描边撤掉、
   // 在飞的悬停/划词结果作废（监听器保持原样——用户接下来还要用）。
   hideTooltip();
   hover?.reset();
   selection?.reset();
-  // 世代 +1 接管在飞的那一轮（它随后在每个 await 后安静退出），并**当场释放守卫**：
-  // 还原之后紧接着的一次翻译（Alt+T 连按两下、或还原后点右键菜单）必须真的跑起来，
-  // 不能被一个还在飞的上一轮挡住；上一轮跑完时也不会再动这一轮的状态。
-  generation += 1;
-  running = false;
+}
+
+/** 已排程的自动翻译。同一时刻最多一个：提示只在页面打开时读一次。 */
+let autoTranslateTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * 取消已排程的自动翻译。
+ *
+ * 两个调用点：用户手动翻译（他已经在做了，定时器再补一次是多余的）与还原
+ * （还原是一个明确的"别翻"信号——几秒后又自己翻回来，用户会以为开关坏了）。
+ */
+function cancelAutoTranslate(): void {
+  if (autoTranslateTimer === null) return;
+  clearTimeout(autoTranslateTimer);
+  autoTranslateTimer = null;
+}
+
+/**
+ * 页面打开时按设置排一次自动翻译。**只由主帧排程**：子帧等主帧到点后扇出的
+ * `TRANSLATE_PAGE`（见 `requestFrameFanout`），各自排程会变成"每个 iframe 各读一次设置、
+ * 各按自己的 hostname 判规则"。
+ *
+ * 判据全在 `auto-translate.ts`（纯函数、有单测）；这里只做三件事：读设置、起定时器、
+ * 到点走与 `TOGGLE_PAGE` 完全同一条路。
+ */
+async function scheduleAutoTranslate(): Promise<void> {
+  const mine = generation;
+  const href = location.href;
+  if (IS_SUBFRAME) return;
+  /**
+   * 只读那个**小键**（`AUTO_TRANSLATE_HINT_KEY`），不读整份设置。
+   *
+   * T2 的惰性化承诺是"没用就等于没发生"：模块加载不反序列化整份设置（含每个档案的
+   * apiKey）。自动翻译是唯一必须在加载时就知道答案的功能，所以设置页保存时顺手压了一份
+   * 只含判定字段的提示——这里读它，一个几百字节的对象，没有任何凭据。
+   */
+  let hint: AutoTranslateHint | null;
+  try {
+    const stored = await chrome.storage.local.get(AUTO_TRANSLATE_HINT_KEY);
+    hint = parseAutoTranslateHint(stored[AUTO_TRANSLATE_HINT_KEY]);
+  } catch {
+    // 存储读不出来：与"没开"同一条路（手动翻译那条会另行报错）。
+    return;
+  }
+  if (hint === null || mine !== generation || href !== location.href) return;
+  const decision = decideAutoTranslate({
+    hostname: location.hostname,
+    rules: hint.rules,
+    delaySeconds: hint.delay,
+    engineReady: hint.engineReady,
+  });
+  if (!decision.run) return;
+  watchNavigation();
+  autoTranslateTimer = setTimeout(() => {
+    autoTranslateTimer = null;
+    // 到点时页面可能已经翻过了（用户手比定时器快），或正在翻：什么都不做。
+    if (renderer !== null || running || href !== location.href || generation !== mine) return;
+    requestFrameFanout('translate');
+    void translatePage().catch((raw: unknown) => {
+      notify(`翻译失败：${raw instanceof Error ? raw.message : String(raw)}`);
+    });
+  }, decision.delayMs);
+}
+
+/**
+ * 主帧切换之后，请后台把**同一个动作**扇出给同一页的其余帧。
+ *
+ * 为什么不是每个帧各自 toggle：帧的加载时间不同（页内链接、后加载的广告位），一次按键会
+ * 变成"主帧还原、子帧翻译"。方向只由主帧按自己的状态定一次，其余帧收到的是明确动作。
+ *
+ * 子帧不发起（它压根不处理 `TOGGLE_PAGE`，见消息层的帧守卫）；发送失败静默——扇不出去
+ * 只意味着子帧这一轮没跟上，主帧的译文不受影响。
+ */
+function requestFrameFanout(action: 'translate' | 'restore'): void {
+  if (IS_SUBFRAME) return;
+  void chrome.runtime
+    .sendMessage({ type: MSG.FANOUT_ACTION, payload: { action } })
+    .catch(() => undefined);
+}
+
+function resetNavigation(): void {
+  if ((globalThis as { __jinyiContentInstance?: symbol }).__jinyiContentInstance !== INSTANCE_TOKEN) return;
+  pageScopeOverride = null;
+  restorePage();
+}
+
+function checkLocation(): void {
+  if (session && session.href !== location.href) resetNavigation();
+}
+
+function translationConfig(value: unknown): string {
+  const settings = value as Partial<UiSettings> | undefined;
+  const active = Array.isArray(settings?.profiles)
+    ? settings.profiles.find((profile) => profile?.id === settings.engineId)
+    : undefined;
+  const rules = Array.isArray(settings?.siteRules) ? settings.siteRules : DEFAULT_SETTINGS.siteRules;
+  return JSON.stringify([
+    settings?.sourceLang ?? DEFAULT_SETTINGS.sourceLang,
+    settings?.targetLang ?? DEFAULT_SETTINGS.targetLang,
+    settings?.promptPreset ?? DEFAULT_SETTINGS.promptPreset,
+    resolveEffectiveMainContentOnly(
+      rules,
+      location.hostname,
+      settings?.mainContentOnly ?? DEFAULT_SETTINGS.mainContentOnly,
+      pageScopeOverride,
+    ),
+    settings?.skipPageChrome ?? DEFAULT_SETTINGS.skipPageChrome,
+    settings?.engineId ?? DEFAULT_SETTINGS.engineId,
+    active?.kind, active?.baseUrl, active?.activeModel,
+  ]);
+}
+
+let watchingNavigation = false;
+function watchNavigation(): void {
+  if (watchingNavigation) return;
+  watchingNavigation = true;
+  for (const event of ['pagehide', 'popstate', 'hashchange']) window.addEventListener(event, resetNavigation);
+  for (const event of ['turbo:before-visit', 'turbo:before-cache', 'pjax:beforeSend', 'pjax:start']) {
+    document.addEventListener(event, resetNavigation, true);
+  }
+  (window as Window & { navigation?: EventTarget }).navigation?.addEventListener('currententrychange', checkLocation);
+  chrome.storage.onChanged?.addListener((changes, area) => {
+    if (area !== 'local') return;
+    const change = changes[SETTINGS_KEY];
+    if (change && translationConfig(change.oldValue) !== translationConfig(change.newValue)) {
+      if (session) restorePage();
+      else {
+        hover?.reset();
+        selection?.reset();
+        hideTooltip();
+      }
+    }
+  });
 }
 
 /**
@@ -1063,19 +1465,62 @@ function restorePage(): void {
  * 不响应，弹窗就会一直等到消息端口超时——用户看到的是一个没反应的按钮而不是原因。
  */
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  checkLocation();
   const type = (message as { type?: string } | null)?.type;
 
-  // 后台推来的"这批正在做第 n 次尝试"：只改页面上那几段的占位文本，不需要回应。
-  if (isAttemptMessage(message)) {
-    renderer?.markRetrying(message.payload.ids, message.payload.attempt);
+  if (isCacheHitsMessage(message)) {
+    const owner = session;
+    if (owner && message.payload.sessionId === owner.id) {
+      for (const hit of message.payload.results) {
+        owner.hits.get(hit.id)?.(hit);
+        owner.hits.delete(hit.id);
+      }
+    }
     return false;
+  }
+  if (isAttemptMessage(message)) {
+    if (session && message.payload.sessionId === session.id) renderer?.markRetrying(message.payload.ids, message.payload.attempt);
+    return false;
+  }
+
+  /**
+   * 页面级消息只归主帧（见 `IS_SUBFRAME`）：状态回执、当页作用域、悬停/划词开关都是
+   * "这一页"的属性，子帧回答了只会让弹窗拿到一个随机帧的读数（典型是一个 `total: 0` 的广告位）。
+   *
+   * **`TOGGLE_PAGE` 也在这一列**：它同时是"决定方向"的那条消息。子帧各自 toggle 会与主帧
+   * 分道（帧的加载时间不同），所以方向只由主帧定一次，其余帧等 `FANOUT_ACTION` 扇出的
+   * **明确动作**（`TRANSLATE_PAGE` / `RESTORE_PAGE`）。
+   *
+   * **不回应**（`return false`）而不是回一个空对象：发送方按"没有接收方"处理，与它今天对
+   * 旧版内容脚本的处理走同一条路径（弹窗会退回自己的设置读数），不会把一个假状态渲染出去。
+   * `TRANSLATE_SELECTION` **不在此列**：右键菜单按 `info.frameId` 定点投递，选区在哪个帧
+   * 就该由哪个帧翻——包括子帧。
+   */
+  if (
+    IS_SUBFRAME &&
+    (type === MSG.GET_PAGE_STATE ||
+      type === MSG.SET_PAGE_SCOPE ||
+      type === MSG.APPLY_SETTINGS ||
+      type === MSG.TOGGLE_PAGE)
+  ) {
+    return false;
+  }
+
+  // 惰性化（T2）：**点图标**也是一次真实手势（弹窗一打开就会问 `GET_PAGE_STATE`）。
+  // 划词/悬停的控制器在这里建起来，用户从弹窗点"翻译此页"时它们已经在了。
+  if (
+    type === MSG.GET_PAGE_STATE ||
+    type === MSG.APPLY_SETTINGS ||
+    type === MSG.TRANSLATE_SELECTION
+  ) {
+    activateFeatures();
   }
 
   const runTranslate = (): void => {
     translatePage()
       .catch((raw: unknown) => {
         const detail = raw instanceof Error ? raw.message : String(raw);
-        toast(`翻译失败：${detail}`);
+        notify(`翻译失败：${detail}`);
       })
       .then(() => sendResponse(currentState()));
   };
@@ -1090,7 +1535,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false;
   }
   if (type === MSG.TOGGLE_PAGE) {
-    if (renderer) {
+    // 方向在这里定一次（状态只有本帧知道），然后请后台把同一个动作扇给其余帧。
+    // 扇出**先于**翻译发起：子帧不必等主帧那几百段跑完才开始。
+    const action = renderer === null && !running ? 'translate' : 'restore';
+    requestFrameFanout(action);
+    if (action === 'restore') {
       restorePage();
       sendResponse(currentState());
       return false;
@@ -1107,6 +1556,35 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const payload = (message as { payload?: { text?: unknown } } | null)?.payload;
     controllers().selection.translateFromMenu(payload?.text);
     sendResponse({ ok: true });
+    return false;
+  }
+  /**
+   * 弹窗的「仅正文 / 整页」当页切换（T4）。
+   *
+   * 切换范围会取消还在进行的会话。已经翻好的页面此刻不会重采（采集在那一轮就做完了，
+   * 改范围也变不出新的段落），所以回执带回 `translated` —— 弹窗据此说
+   * "重新翻译此页生效"，而不是把一次静默无变化说成"已切换"。
+   *
+   * **不写存储、不写站点规则**（见 pageScopeOverride 的注释）：这是一次性的当页决定。
+   * 想长期生效要去设置页改 `mainContentOnly` 或加一条站点规则（`content-only` / `full-page`）。
+   */
+  if (type === MSG.SET_PAGE_SCOPE) {
+    const payload = (message as SetPageScopeMessage | null)?.payload;
+    const next =
+      typeof payload?.mainContentOnly === 'boolean'
+        ? payload.mainContentOnly
+        : (pageScopeOverride ?? pageMainContent.enabled);
+    const unfinished = running || !!session?.rounds || finished.size + failedIds.size < segments.length;
+    if (unfinished && typeof payload?.mainContentOnly === 'boolean' &&
+        (pageSnapshot === null || next !== pageMainContent.enabled)) restorePage();
+    watchNavigation();
+    pageScopeOverride = next;
+    // 页面没在翻译状态时没有"本轮"可改，但读数要跟上：诊断那一刻问的是"下一轮会是哪一档"。
+    if (pageSnapshot === null) {
+      pageMainContent = { enabled: next, reason: '本轮未开始（页面还没翻译过）' };
+    }
+    const reply: SetPageScopeResponse = { ok: true, mainContentOnly: next, translated: renderer !== null };
+    sendResponse(reply);
     return false;
   }
   if (type === MSG.APPLY_SETTINGS) {

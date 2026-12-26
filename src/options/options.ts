@@ -15,6 +15,7 @@ import { shortcutsSection } from './sections/shortcuts';
 import { glossarySection } from './sections/glossary';
 import { siteRulesSection } from './sections/site-rules';
 import { promptSection } from './sections/prompt';
+import { advancedSection } from './sections/advanced';
 import { cacheSection } from './sections/cache';
 import { privacySection } from './sections/privacy';
 import type { Section, SectionContext } from './section';
@@ -39,6 +40,7 @@ export const SECTIONS: readonly Section[] = [
   glossarySection,
   siteRulesSection,
   promptSection,
+  advancedSection,
   cacheSection,
   privacySection,
 ];
@@ -93,15 +95,48 @@ function bindSearch(): void {
   // `Cannot read properties of null (reading 'addEventListener')` 拒绝）。
   const input = document.querySelector<HTMLInputElement>('#search');
   if (input === null) return;
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+    if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]')) return;
+    event.preventDefault();
+    input.focus();
+    input.select();
+  });
   const search = createSearch(SECTIONS);
   input.addEventListener('input', () => {
     search.apply(input.value);
   });
 }
 
+/** 保留原生锚点跳转，让滚动和搜索后的高亮跟随可见区块。 */
+function bindNavigation(): void {
+  const entries = SECTIONS.map(({ id }) => ({
+    section: document.getElementById('sec-' + id),
+    link: document.querySelector<HTMLAnchorElement>(`[data-nav="${id}"]`),
+  }));
+  function update(): void {
+    const visible = entries.filter(({ section }) => section && !section.hidden);
+    const atBottom = window.scrollY > 0 && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1;
+    const anchor = visible.find(({ section }) => section?.matches(':target') && section.getBoundingClientRect().top >= 0);
+    const current = atBottom
+      ? anchor ?? visible.at(-1)
+      : visible.filter(({ section }) => section!.getBoundingClientRect().top <= 110).at(-1) ?? visible[0];
+    for (const entry of entries) {
+      if (entry === current) entry.link?.setAttribute('aria-current', 'location');
+      else entry.link?.removeAttribute('aria-current');
+    }
+  }
+  document.addEventListener('scroll', update, { passive: true });
+  window.addEventListener('resize', update);
+  window.addEventListener('hashchange', update);
+  document.getElementById('search')?.addEventListener('input', update);
+  update();
+}
+
 function init(): void {
   for (const section of SECTIONS) section.bind(context);
   bindSearch();
+  bindNavigation();
   runSafely(engineStatus, '设置读取失败', start);
 }
 

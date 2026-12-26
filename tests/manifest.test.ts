@@ -12,8 +12,8 @@
  * - `content_scripts.matches` 声明的那些通配站点**不算**宿主权限——Chromium 的权限设计文档
  *   明写 scriptable hosts "do not affect any other API"（内容脚本的匹配范围不授予任何 API
  *   访问权）；
- * - `optional_host_permissions` 在用户授权前不生效，而且我们只在用户配置自定义引擎地址时
- *   才去申请它，普通网站从来不在其中。
+ * - `optional_host_permissions` 已按 D2=(b) 删除（见下），所以站点访问这半边只剩静态
+ *   `content_scripts`，它同样不授予任何 API 访问权。
  *
  * 选 `activeTab` 而不是 `tabs`：`tabs` 会带来"读取您的浏览记录"这条安装警告，为一个提示行
  * 不值得；`activeTab` 不产生任何安装警告，而且**点击扩展图标打开弹窗本身就是 user
@@ -34,9 +34,18 @@ interface Manifest {
   permissions?: unknown;
   /** 默认主机权限：单元 E 起是**显式空数组**（`[]`），不是"这个键没了"。 */
   host_permissions?: unknown;
-  /** 可选主机权限：自定义端点按需申请用，**一个字都不许动**。 */
+  /**
+   * 可选主机权限：**D2=(b) 起整条删除**。
+   *
+   * 为什么删而不是留着"为将来预留"：实测它不贡献 `getAll().origins`（对照实验见
+   * `docs/compliance/permission-snapshot.md` §④），而 D2 又否掉了按需注入那条路——
+   * 留着就是一个"没有用途、却要在商店审核里逐项解释"的声明。字段本身仍留在接口里，
+   * 只为把"键必须不存在"这条断言写得出来。
+   */
   optional_host_permissions?: unknown;
+  minimum_chrome_version?: unknown;
   action?: { default_popup?: unknown };
+  commands?: Record<string, { suggested_key?: { default?: unknown } }>;
 }
 
 function manifest(): Manifest {
@@ -65,28 +74,45 @@ describe('manifest 权限：弹窗要能读到当前标签页的 url', () => {
   });
 
   /**
-   * **安装/更新不请求任何站点访问权**这句用户可见承诺的**唯一**机器守卫。
+   * **安装/更新不请求任何默认主机权限**：`host_permissions` 是显式空数组。
    *
    * 牙在哪：谁把 `https://translate.googleapis.com/*`（或别的域名）加回默认主机权限，这条当场红。
-   * 为什么断言 `[]` 而不是"键不存在"：显式空数组表达"我们查过这件事、结论是零权限"，
+   * 为什么断言 `[]` 而不是"键不存在"：显式空数组表达"我们查过这件事、结论是零默认宿主权限"，
    * `toEqual([])` 同时把"不小心把键删了"钉在"这是一次遗漏"而不是"这是一次决定"上
    * （两者行为等价，但 diff 里看得见区别）。
+   *
+   * ⚠ 别把这条读成"安装时不请求站点访问权"：站点访问来自下面的静态 `content_scripts`
+   * （全站注入），安装提示仍然是"读取和更改您在所有网站上的数据"。口径见 `docs/manual.md`。
    */
-  it('默认不声明任何主机权限：安装与更新都不请求站点访问权', () => {
+  it('默认不声明任何主机权限（host_permissions 为空数组）', () => {
     expect(manifest().host_permissions).toEqual([]);
   });
 
   /**
-   * 这条是**反向**约束（与上面「不许有 `tabs`」那条同一性质，理由也同一性质：
-   * **改了也不会红**）。
+   * **D2=(b) 的连带动作**：整条删除 `optional_host_permissions`（不是置空数组）。
    *
-   * 清空 `host_permissions` 的人很容易顺手把 `optional_host_permissions` 也"一起清理干净"
-   * ——那样自定义端点会**永远申请不到授权**（`shared/host-permission.ts` 申请的 origin
-   * 不在可选清单里，Chrome 直接拒绝），而所有测试都是替身、**一条都不会红**：
-   * 弹窗与设置页的授权断言在 `tests/helpers/chrome-stub.ts` 的 `grantedOrigins` 上，
-   * 那个替身**不看 manifest**。真机上用户会看到设置页说"已授权访问"，而请求被浏览器拦下。
+   * 为什么"删除"与"置空"要分开钉：置空数组会留下一句"我们声明了一个空的可选权限集"，
+   * 在商店审核里仍是一个要解释的字段，而它已经没有任何用途——D2 否掉了按需注入，
+   * 自定义端点走的是 `shared/host-permission.ts` 的 `permissions.request`（它的模式覆盖
+   * 由 `content_scripts` 的全站匹配提供）。`undefined` 才是"这次决定是删掉"。
    */
-  it('可选主机权限原样保留：自定义端点的授权链路一个字都不许动', () => {
-    expect(manifest().optional_host_permissions).toEqual(['http://*/*', 'https://*/*']);
+  it('可选主机权限已删除：字段不存在（不是空数组）', () => {
+    expect(manifest().optional_host_permissions).toBeUndefined();
+  });
+
+  /**
+   * `minimum_chrome_version`：实际依赖是 `chrome.storage.session`（`background/service-worker.ts`
+   * 一启动就要读它，见该文件的注释）。声明它之后，低于该版本的 Chrome 会**直接拒绝安装**，
+   * 而不是装上一个"打开就静默失效"的扩展——后者用户连报错都看不到。
+   *
+   * 102 是 `storage.session` 进入稳定版的那个版本；这条断言把"我们承诺的最低版本"钉在源码里，
+   * 与 `manifest.json` 同时改才可能一起漂。
+   */
+  it('声明最低 Chrome 版本 102：低于它的浏览器装不上，而不是装上后静默失效', () => {
+    expect(manifest().minimum_chrome_version).toBe('102');
+  });
+
+  it('整页翻译默认快捷键是 Alt+W（toggle-translate）', () => {
+    expect(manifest().commands?.['toggle-translate']?.suggested_key?.default).toBe('Alt+W');
   });
 });

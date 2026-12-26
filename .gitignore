@@ -13,6 +13,7 @@ logo/
 # 加闸之前的底稿快照，`.qa/analyze-sent.mjs --dir=sent-baseline` 读它做前后对比（同样不入库）。
 .qa/sent-baseline/
 .qa/out-*
+.qa/perf/
 .qa/state.json
 # ⚠ 这个文件里是**真实服务商 API Key**（measure-latency.mjs 直连真接口用），永不入库。
 .qa/endpoint.json
@@ -23,3 +24,6 @@ logo/
 # 多智能体团队的运行时状态目录（team.json / 各成员 inbox）：本机过程产物，不是项目源码。
 # 里面哪怕只有一份没开工的计划也不入库——按规矩这个目录由工具自己管，人不碰。
 .agent-teams/
+# 本机工具记忆与过程性评审记录，不入库
+.workbuddy/
+reviews/

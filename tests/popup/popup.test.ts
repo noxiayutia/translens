@@ -23,7 +23,13 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LANGUAGES } from '../../src/core/lang';
 import { MSG, type PageState } from '../../src/shared/messages';
-import { CURRENT_VERSION, DISPLAY_MODES, NO_ENGINE_PROBLEM, SETTINGS_KEY } from '../../src/shared/settings';
+import {
+  CURRENT_VERSION,
+  DISPLAY_MODES,
+  NO_ENGINE_PROBLEM,
+  PROMPT_PRESETS,
+  SETTINGS_KEY,
+} from '../../src/shared/settings';
 import { installChromeStub, type ChromeStub } from '../helpers/chrome-stub';
 
 /**
@@ -48,7 +54,11 @@ interface PopupUi {
   hoverToggle: HTMLInputElement;
   selectionToggle: HTMLInputElement;
   targetLang: HTMLSelectElement;
+  /** 翻译风格预设下拉（v9）。 */
+  promptPreset: HTMLSelectElement;
   engine: HTMLSelectElement;
+  /** 「本页范围」下拉（T4：当页的「仅正文 / 整页」一次性切换，`content` / `full` 两档）。 */
+  pageScope: HTMLSelectElement;
   /** 模型那一整行（`hidden` 是"这个档案只有 ≤ 1 个模型"的读数）；它自己也是判据之一。 */
   modelField: HTMLLabelElement;
   model: HTMLSelectElement;
@@ -56,7 +66,7 @@ interface PopupUi {
   optionsButton: HTMLButtonElement;
 }
 
-/** `popup.html` 里的十一个控件；按 id 取，取不到直接失败。 */
+/** `popup.html` 里的十二个控件；按 id 取，取不到直接失败。 */
 function ui(): PopupUi {
   const pick = <T extends HTMLElement>(id: string): T => {
     const found = document.getElementById(id);
@@ -70,7 +80,9 @@ function ui(): PopupUi {
     hoverToggle: pick<HTMLInputElement>('hover-translate'),
     selectionToggle: pick<HTMLInputElement>('selection-translate'),
     targetLang: pick<HTMLSelectElement>('target-lang'),
+    promptPreset: pick<HTMLSelectElement>('prompt-preset'),
     engine: pick<HTMLSelectElement>('engine'),
+    pageScope: pick<HTMLSelectElement>('page-scope'),
     modelField: pick<HTMLLabelElement>('model-field'),
     model: pick<HTMLSelectElement>('model'),
     hint: pick<HTMLParagraphElement>('engine-hint'),
@@ -244,8 +256,10 @@ describe('popup.html 结构', () => {
     // 9 个控件（7 个原有 + 「悬停翻译」「划词翻译」两个快捷开关，规格 §7.1 第 5 项）
     // + 站点规则提示行 `#site-rule-hint` 与它的「解除」按钮 `#site-rule-unblock`（Task 3）
     // + 模型那一行 `#model-field` 与它的下拉 `#model`（Task C5，规格 §7：**只在**该档案有
-    //   2 个以上模型时可见——可见性归 `hidden` 管，这里只钉"两个 id 都在 HTML 里"）。
-    expect(parsed.querySelectorAll('[id]').length).toBe(13);
+    //   2 个以上模型时可见——可见性归 `hidden` 管，这里只钉"两个 id 都在 HTML 里"）
+    // + 「本页范围」下拉 `#page-scope`（T4：只对这一页的「仅正文 / 整页」切换）。
+    // + 「翻译风格」下拉 `#prompt-preset`（v9：内置预设，弹窗与设置页共用同一份清单）。
+    expect(parsed.querySelectorAll('[id]').length).toBe(15);
   });
 });
 
@@ -450,7 +464,8 @@ describe('受限页面', () => {
     expect(toggle.dataset.active).toBeUndefined();
     // 页面本身是可以翻译的，只是这一条消息没走通：再点一次是合理动作，不该被锁死。
     expect(toggle.disabled).toBe(false);
-    expect(status.textContent).toContain('请重新打开弹窗重试');
+    // 指向真正有效的动作：这种情况重开弹窗没用，刷新标签页才有用。
+    expect(status.textContent).toContain('请刷新当前页面后重试');
     // 不要建议重新加载页面：翻译可能正在跑，那是唯一会丢掉已完成部分的建议。
     expect(status.textContent).not.toContain('重新加载页面');
     expect(sentTypes()).toEqual([MSG.GET_PAGE_STATE, MSG.TOGGLE_PAGE]);
@@ -588,6 +603,18 @@ describe('引擎提示区（判据看的是 resolveEngine 解析出来的那一�
     // **核心句逐字来自常量**（唯一来源），不在测试里抄一遍整句。
     expect(hint.textContent).toBe(`${NO_ENGINE_PROBLEM}。点右上角齿轮打开设置页。`);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(['', 'deleted'])('旧配置仅有一项且选择失效时仍可选中并保存 %s', async engineId => {
+    await seedSettings({ engineId, profiles: [profileOf()] });
+    await loadPopup();
+    const { engine, hint } = ui();
+    expect(engine.value).toBe('');
+    expect(engine.options[0].disabled).toBe(true);
+    expect(hint.textContent).toContain('选择已保存的档案');
+    engine.value = 'p-1';
+    engine.dispatchEvent(new Event('change'));
+    await waitFor(async () => (await storedSettings()).engineId === 'p-1');
   });
 
   it('有档案时那一行照常显示（上面那条的反面：不写它，「永远隐藏」也能过）', async () => {
@@ -831,7 +858,7 @@ describe('模型下拉（规格 §7：只有 > 1 个模型时才出现）', () =
     model.dispatchEvent(new Event('change'));
 
     await waitFor(() => status.textContent.includes('重新翻译'));
-    expect(status.textContent).toContain('Alt+T');
+    expect(status.textContent).toContain('Alt+W');
     expect(status.textContent).toContain('a2');
     expect(await storedActiveModel('p-a')).toBe('a2');
     // 不自动重翻：一个 TOGGLE_PAGE 都不许发。
@@ -932,7 +959,7 @@ describe('显示模式', () => {
     displayMode.dispatchEvent(new Event('change'));
 
     await waitFor(async () => (await storedSettings()).displayMode === 'bilingual');
-    expect(status.textContent).toBe('按 Alt+T 也可以快速开关。');
+    expect(status.textContent).toBe('按 Alt+W 也可以快速开关。');
   });
 
   it('保存被拒绝时说明原因并回滚下拉，不留下"改了其实没生效"', async () => {
@@ -948,6 +975,87 @@ describe('显示模式', () => {
 
     await waitFor(() => status.textContent.includes('设置未能保存'));
     expect(displayMode.value).toBe('translated-only');
+    expect(status.textContent).toContain('已跳过保存');
+  });
+});
+
+describe('翻译风格', () => {
+  it('选项来自共享预设清单，并按存储选中当前值', async () => {
+    await seedSettings({ promptPreset: 'natural' });
+    await loadPopup();
+
+    const { promptPreset } = ui();
+    expect(Array.from(promptPreset.options).map((option) => [option.value, option.textContent])).toEqual(
+      PROMPT_PRESETS.map((preset) => [preset.value, preset.label]),
+    );
+    expect(promptPreset.value).toBe('natural');
+  });
+
+  it('默认选中「标准均衡」（default）', async () => {
+    await seedSettings({});
+    await loadPopup();
+    expect(ui().promptPreset.value).toBe('default');
+  });
+
+  it('切换预设写进存储，其它字段原样保留', async () => {
+    await seedWithProfile({ promptPreset: 'default', targetLang: 'ja', systemPrompt: '保留提示词' });
+    await loadPopup();
+
+    const { promptPreset } = ui();
+    promptPreset.value = 'tech';
+    promptPreset.dispatchEvent(new Event('change'));
+
+    await waitFor(async () => (await storedSettings()).promptPreset === 'tech');
+    const stored = await storedSettings();
+    expect(stored.promptPreset).toBe('tech');
+    expect(stored.targetLang).toBe('ja');
+    expect(stored.systemPrompt).toBe('保留提示词');
+    expect(stored.engineId).toBe('p-a');
+  });
+
+  it('页面已翻译时提示"翻译风格已更新，重新翻译此页生效。"', async () => {
+    await seedSettings({ promptPreset: 'default' });
+    respondWithState(() => pageState({ translated: true, total: 2, done: 2 }));
+    await loadPopup();
+
+    const { promptPreset, status } = ui();
+    expect(status.textContent).toBe('已翻译 2 / 2 段');
+
+    promptPreset.value = 'natural';
+    promptPreset.dispatchEvent(new Event('change'));
+
+    await waitFor(() => status.textContent?.includes('重新翻译此页生效') ?? false);
+    expect(status.textContent).toBe('翻译风格已更新，重新翻译此页生效。');
+    expect((await storedSettings()).promptPreset).toBe('natural');
+    // 只写设置，不调用主按钮/不重译当前页。
+    expect(sentTypes()).toEqual([MSG.GET_PAGE_STATE]);
+  });
+
+  it('页面还没翻译时不打扰用户', async () => {
+    await seedSettings({ promptPreset: 'default' });
+    respondWithState(() => pageState());
+    await loadPopup();
+
+    const { promptPreset, status } = ui();
+    promptPreset.value = 'tech';
+    promptPreset.dispatchEvent(new Event('change'));
+
+    await waitFor(async () => (await storedSettings()).promptPreset === 'tech');
+    expect(status.textContent).toBe('按 Alt+W 也可以快速开关。');
+  });
+
+  it('保存被拒绝时说明原因并回滚下拉', async () => {
+    await seedSettings({ promptPreset: 'natural' });
+    await loadPopup();
+
+    const { promptPreset, status } = ui();
+    await chromeStub.storage.local.set({ [SETTINGS_KEY]: { version: CURRENT_VERSION + 1 } });
+
+    promptPreset.value = 'tech';
+    promptPreset.dispatchEvent(new Event('change'));
+
+    await waitFor(() => status.textContent?.includes('设置未能保存') ?? false);
+    expect(promptPreset.value).toBe('natural');
     expect(status.textContent).toContain('已跳过保存');
   });
 });
@@ -1270,5 +1378,248 @@ describe('站点规则「永不翻译」：弹窗状态行与一键解除', () =
     expect(status.textContent).toContain('已跳过保存');
     expect(hint.hidden).toBe(false);
     expect((await storedSiteRules()).length).toBe(1);
+  });
+});
+
+/**
+ * 「本页范围」（T4）：**只对当前这一页**的一次性切换。
+ *
+ * 三条边界各自一条用例，缺一条就有一类假话是绿的：
+ * - 显示值 = 当页覆盖优先、否则设置那一档（猜一个值写进去就是"弹窗说仅正文、页面翻的是整页"）；
+ * - 切换**不落盘**（落盘就等于把它变成了一个设置项，与"刷新即失效"的承诺相反）；
+ * - 没被页面确认时**拨回**并如实说明（停在用户刚拨的那一格 = 宣称切换成功了）。
+ */
+describe('弹窗：本页范围（仅正文 / 整页）', () => {
+  /** 内容脚本替身：状态查询回 `read()`，切换回 `scopeReply`（`undefined` = 没响应）。 */
+  function respond(read: () => PageState, scopeReply: unknown): void {
+    chromeStub.tabs.responder = (_tabId, message) => {
+      const type = (message as { type?: string } | null)?.type;
+      if (type === MSG.GET_PAGE_STATE) return read();
+      if (type === MSG.SET_PAGE_SCOPE) return scopeReply;
+      return undefined;
+    };
+  }
+
+  /** 弹窗发给内容脚本的最后一条 `SET_PAGE_SCOPE` 的 payload。 */
+  function lastScopePayload(): unknown {
+    const sent = chromeStub.tabs.sent
+      .map(({ message }) => message as { type?: string; payload?: unknown })
+      .filter((message) => message.type === MSG.SET_PAGE_SCOPE);
+    return sent[sent.length - 1]?.payload;
+  }
+
+  it('打开时显示设置里那一档：true ⇒ 仅正文，false ⇒ 整页', async () => {
+    await seedSettings({ mainContentOnly: true });
+    respond(() => pageState(), { ok: true, mainContentOnly: true, translated: false });
+    await loadPopup();
+    expect(ui().pageScope.value).toBe('content');
+
+    // 另一半（存的是 false）：同一条路，只改设置那一档。
+    chromeStub.storage.local.clear();
+    vi.resetModules();
+    document.body.innerHTML = '';
+    await seedSettings({ mainContentOnly: false });
+    respond(() => pageState(), { ok: true, mainContentOnly: false, translated: false });
+    await loadPopup();
+    expect(ui().pageScope.value).toBe('full');
+  });
+
+  it('页面报的当页覆盖优先于设置（这一页被切过，下拉要说那一档）', async () => {
+    await seedSettings({ mainContentOnly: true });
+    respond(() => pageState({ scopeOverride: false }), undefined);
+    await loadPopup();
+
+    // 设置是 true（仅正文），但这一页被临时切成整页：显示整页。
+    expect(ui().pageScope.value).toBe('full');
+  });
+
+  it('切到「整页」：发 SET_PAGE_SCOPE 带 mainContentOnly=false，且**不落盘**', async () => {
+    await seedSettings({ mainContentOnly: true });
+    respond(() => pageState(), { ok: true, mainContentOnly: false, translated: false });
+    await loadPopup();
+
+    const scope = ui().pageScope;
+    scope.value = 'full';
+    scope.dispatchEvent(new Event('change'));
+    await settle();
+
+    expect(lastScopePayload()).toEqual({ mainContentOnly: false });
+    expect(ui().status.textContent).toContain('下一次翻译生效');
+    expect(scope.value).toBe('full');
+    // 一次性切换的定义性判据：存储里那一档**没被动**（它不是设置项）。
+    expect((await storedSettings()).mainContentOnly).toBe(true);
+  });
+
+  it('页面已经翻好时如实说"重新翻译此页生效"（改范围变不出新的段落）', async () => {
+    await seedSettings({ mainContentOnly: true });
+    respond(() => pageState({ translated: true, total: 12, done: 12 }), {
+      ok: true,
+      mainContentOnly: false,
+      translated: true,
+    });
+    await loadPopup();
+
+    const scope = ui().pageScope;
+    scope.value = 'full';
+    scope.dispatchEvent(new Event('change'));
+    await settle();
+
+    expect(ui().status.textContent).toContain('重新翻译此页生效');
+  });
+
+  it('页面没确认（旧内容脚本 / 没有内容脚本的页面）：拨回真正生效的那一档并说明', async () => {
+    await seedSettings({ mainContentOnly: true });
+    respond(() => pageState(), undefined);
+    await loadPopup();
+
+    const scope = ui().pageScope;
+    scope.value = 'full';
+    scope.dispatchEvent(new Event('change'));
+    await settle();
+
+    // 停在用户刚拨的那一格等于宣称切换成功了——而那一次消息其实没有送达。
+    expect(scope.value).toBe('content');
+    expect(ui().status.textContent).toContain('没能确认');
+  });
+});
+
+/**
+ * 站点规则范围动作（`content-only` / `full-page`）在弹窗里的呈现与解除：
+ * - `#page-scope` 默认同步显示命中规则的范围（无临时覆盖时）；
+ * - `#site-rule-hint` 展示命中规则状态与解除按钮，临时覆盖反向时注明；
+ * - 弹窗临时切换绝不修改存储里的 `siteRules`；
+ * - 解除只删命中的那条，之后按默认范围或下一条命中规则显示。
+ */
+describe('站点规则范围动作：弹窗展示与解除', () => {
+  function respondPageState(state: PageState, scopeReply?: unknown): void {
+    chromeStub.tabs.responder = (_tabId, message) => {
+      const type = (message as { type?: string } | null)?.type;
+      if (type === MSG.GET_PAGE_STATE) return state;
+      if (type === MSG.SET_PAGE_SCOPE) return scopeReply;
+      return undefined;
+    };
+  }
+
+  it('命中 content-only：范围下拉默认显示仅正文，提示行展示规则与解除按钮', async () => {
+    stubActiveTabUrl('https://docs.example.com/');
+    await seedSettings({
+      mainContentOnly: false,
+      siteRules: [{ pattern: '*.example.com', action: 'content-only' }],
+    });
+    await loadPopup();
+
+    expect(ui().pageScope.value).toBe('content');
+    const hint = document.getElementById('site-rule-hint') as HTMLElement;
+    expect(hint.hidden).toBe(false);
+    expect(hint.textContent).toContain('此站规则「仅翻正文」。');
+    expect(document.getElementById('site-rule-unblock')).not.toBeNull();
+  });
+
+  it('命中 full-page：范围下拉默认显示整页，提示行展示规则与解除按钮', async () => {
+    stubActiveTabUrl('https://docs.example.com/');
+    await seedSettings({
+      mainContentOnly: true,
+      siteRules: [{ pattern: '*.example.com', action: 'full-page' }],
+    });
+    await loadPopup();
+
+    expect(ui().pageScope.value).toBe('full');
+    const hint = document.getElementById('site-rule-hint') as HTMLElement;
+    expect(hint.hidden).toBe(false);
+    expect(hint.textContent).toContain('此站规则「翻译整页」。');
+    expect(document.getElementById('site-rule-unblock')).not.toBeNull();
+  });
+
+  it('存在 scopeOverride 时下拉优先显示临时覆盖值，提示行标注本页已临时切换', async () => {
+    stubActiveTabUrl('https://docs.example.com/');
+    await seedSettings({
+      mainContentOnly: true,
+      siteRules: [{ pattern: '*.example.com', action: 'content-only' }],
+    });
+    respondPageState(pageState({ scopeOverride: false }));
+    await loadPopup();
+
+    expect(ui().pageScope.value).toBe('full');
+    const hint = document.getElementById('site-rule-hint') as HTMLElement;
+    expect(hint.hidden).toBe(false);
+    expect(hint.textContent).toContain('此站规则「仅翻正文」（本页已临时切为整页）。');
+  });
+
+  it('full-page 被临时切为仅正文时提示行同样注明', async () => {
+    stubActiveTabUrl('https://docs.example.com/');
+    await seedSettings({
+      mainContentOnly: false,
+      siteRules: [{ pattern: '*.example.com', action: 'full-page' }],
+    });
+    respondPageState(pageState({ scopeOverride: true }));
+    await loadPopup();
+
+    expect(ui().pageScope.value).toBe('content');
+    const hint = document.getElementById('site-rule-hint') as HTMLElement;
+    expect(hint.hidden).toBe(false);
+    expect(hint.textContent).toContain('此站规则「翻译整页」（本页已临时切为仅正文）。');
+  });
+
+  it('弹窗临时切换范围不修改存储中的 siteRules', async () => {
+    stubActiveTabUrl('https://docs.example.com/');
+    await seedSettings({
+      mainContentOnly: true,
+      siteRules: [{ pattern: '*.example.com', action: 'content-only' }],
+    });
+    respondPageState(pageState(), { ok: true, mainContentOnly: false, translated: false });
+    await loadPopup();
+
+    const scope = ui().pageScope;
+    scope.value = 'full';
+    scope.dispatchEvent(new Event('change'));
+    await settle();
+
+    expect(scope.value).toBe('full');
+    expect(await storedSiteRules()).toEqual([{ pattern: '*.example.com', action: 'content-only' }]);
+    const hint = document.getElementById('site-rule-hint') as HTMLElement;
+    expect(hint.textContent).toContain('本页已临时切为整页');
+  });
+
+  it('解除 content-only 规则：只删命中那条，提示行隐藏，下拉恢复按全局默认显示', async () => {
+    stubActiveTabUrl('https://docs.example.com/');
+    await seedSettings({
+      mainContentOnly: false,
+      siteRules: [
+        { pattern: '*.example.com', action: 'content-only' },
+        { pattern: 'keep.me', action: 'never' },
+      ],
+    });
+    await loadPopup();
+    expect(ui().pageScope.value).toBe('content');
+
+    (document.getElementById('site-rule-unblock') as HTMLButtonElement).click();
+    await waitFor(async () => (await storedSiteRules()).length === 1);
+
+    expect(await storedSiteRules()).toEqual([{ pattern: 'keep.me', action: 'never' }]);
+    const hint = document.getElementById('site-rule-hint') as HTMLElement;
+    await waitFor(() => hint.hidden === true);
+    expect(ui().pageScope.value).toBe('full');
+    expect(ui().status.textContent).toBe('已解除站点范围规则，下一次翻译按默认范围生效。');
+  });
+
+  it('解除 full-page 规则后下拉改按后续命中规则显示', async () => {
+    stubActiveTabUrl('https://docs.example.com/');
+    await seedSettings({
+      mainContentOnly: true,
+      siteRules: [
+        { pattern: '*.example.com', action: 'full-page' },
+        { pattern: 'docs.example.com', action: 'content-only' },
+      ],
+    });
+    await loadPopup();
+    expect(ui().pageScope.value).toBe('full');
+
+    (document.getElementById('site-rule-unblock') as HTMLButtonElement).click();
+    await waitFor(async () => (await storedSiteRules()).length === 1);
+
+    expect(await storedSiteRules()).toEqual([{ pattern: 'docs.example.com', action: 'content-only' }]);
+    const hint = document.getElementById('site-rule-hint') as HTMLElement;
+    await waitFor(() => hint.hidden === false && (hint.textContent ?? '').includes('此站规则「仅翻正文」。'));
+    expect(ui().pageScope.value).toBe('content');
   });
 });

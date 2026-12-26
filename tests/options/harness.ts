@@ -189,6 +189,17 @@ export async function loadOptions(): Promise<void> {
   await settle();
 }
 
+/**
+ * 在当前替身上挂载 service worker（动态 import 会同步注册 `onMessage` 监听器）。
+ *
+ * 只在需要跑完整 Options → SW → fetch 链路的「测试连接」用例里调用：不要在 `loadOptions()`
+ * 里无条件调用——那些自己注册 `onMessage` 模拟 `FETCH_MODELS` 响应的用例会被抢答。
+ */
+export async function mountServiceWorker(): Promise<void> {
+  const worker = await import('../../src/background/service-worker');
+  await worker.cachesInitialized;
+}
+
 export function engineStatus(): HTMLElement {
   return pick<HTMLElement>('engine-status');
 }

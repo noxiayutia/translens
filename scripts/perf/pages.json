@@ -1,0 +1,19 @@
+{
+  "note": [
+    "collect.mjs 的页集唯一来源（开工档 9 个本地页，读 .qa/fixture/）。",
+    "kind 是**分类**：local = 仓库自建夹具（不涉及真站、不涉及授权）；完成档的快照页将是 snapshot（带源 URL / 抓取日期 / 元素数，需授权，见 §F 第 1 条）。",
+    "desc 是**页型描述**，进采集结果的 kind 字段（沿用本文件出现之前 collect.mjs 里那个常量的语义）。",
+    "改这个文件就等于改量具的页集：加页请连带跑一次 `node scripts/perf/collect.mjs --pages=all --offline`。"
+  ],
+  "pages": [
+    { "name": "article", "kind": "local", "desc": "长文 + 噪声元素（aria-hidden / pre / 隐藏菜单）" },
+    { "name": "chinese", "kind": "local", "desc": "中文页（目标 zh-Hans，应零请求）" },
+    { "name": "inline-code", "kind": "local", "desc": "行内 token（code / kbd / samp）+ 一段 pre>code 反例" },
+    { "name": "japanese", "kind": "local", "desc": "日文页（假名判定 → 送翻）" },
+    { "name": "noise-gate", "kind": "local", "desc": "结构记号闸（n* 挡 / c* 放）" },
+    { "name": "scale214", "kind": "local", "desc": "214 段规模页" },
+    { "name": "scale600", "kind": "local", "desc": "600 段规模页（T2 主夹具）" },
+    { "name": "sr-only", "kind": "local", "desc": "屏读器隐藏文本" },
+    { "name": "verbatim", "kind": "local", "desc": "标识符保真（11 段）" }
+  ]
+}

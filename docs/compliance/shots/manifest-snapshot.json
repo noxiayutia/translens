@@ -1,0 +1,58 @@
+{
+  "action": {
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    },
+    "default_popup": "popup/popup.html",
+    "default_title": "TransLens"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "commands": {
+    "toggle-translate": {
+      "description": "翻译/还原当前页面",
+      "suggested_key": {
+        "default": "Alt+T"
+      }
+    }
+  },
+  "content_scripts": [
+    {
+      "all_frames": false,
+      "js": [
+        "content.js"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "description": "沉浸式网页翻译：默认只显示译文（可切换双语对照），支持自建 OpenAI 兼容 API（DeepSeek / OpenAI / Ollama 等）。",
+  "host_permissions": [],
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "manifest_version": 3,
+  "name": "TransLens",
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "options_page": "options/options.html",
+  "permissions": [
+    "storage",
+    "contextMenus",
+    "activeTab"
+  ],
+  "version": "0.1.0"
+}

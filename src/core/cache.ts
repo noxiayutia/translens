@@ -23,6 +23,9 @@ const META_KEY = 'jt:meta';
 /** 命中后按此间隔刷新一次条目的 `t`；间隔内的重复命中不再写存储。 */
 const REFRESH_INTERVAL_MS = 5000;
 
+/** 一天的毫秒数。TTL 用"天"表达，比较用毫秒——这个换算只该有一份。 */
+const DAY_MS = 86_400_000;
+
 /** 存储写失败（多半是配额满）时，按这个比例强制淘汰最旧的条目来腾空间。 */
 const QUOTA_EVICT_RATIO = 0.1;
 
@@ -107,6 +110,14 @@ export class TranslationCache {
     private readonly area: StorageArea,
     private maxEntries = 5000,
     private readonly now: () => number = () => Date.now(),
+    /**
+     * 保留天数，`0` = 永久（不做时间淘汰）。
+     *
+     * **默认 0** 是刻意的：这个类也被单测与设置页直接用，缺省值必须落在"不删任何数据"这一侧。
+     * 生产路径由 `background/service-worker.ts` 从设置里注入（`setTtlDays`），所以"忘记注入"
+     * 的后果是"TTL 不生效"，不是"按某个猜出来的天数删用户缓存"。
+     */
+    private ttlDays = 0,
   ) {}
 
   private entryKey(hash: string): string {
@@ -121,6 +132,16 @@ export class TranslationCache {
   /** 上限随设置变化时调用；实际裁剪发生在下一次写入或 `prune()`。 */
   setMaxEntries(maxEntries: number): void {
     this.maxEntries = maxEntries;
+  }
+
+  /**
+   * 保留天数随设置变化时调用（`0` = 永久）。
+   *
+   * 与 `setMaxEntries` 同一条纪律：只改"下一次 `prune()` 怎么判"，不在设置写入时就地删数据
+   * ——那会把一次设置保存变成一次规模不可预知的删除。
+   */
+  setTtlDays(ttlDays: number): void {
+    this.ttlDays = Number.isFinite(ttlDays) && ttlDays > 0 ? ttlDays : 0;
   }
 
   async getMany(hashes: string[]): Promise<Map<string, string>> {
@@ -191,18 +212,41 @@ export class TranslationCache {
   }
 
   /**
-   * 全量对账：删掉形状坏掉的条目（连译文都读不出来的记录），把近似计数校正为真实
-   * 条目数，再按上限裁剪。存储被外部改坏、或计数漂移之后，这是唯一的自愈入口
-   * （service worker 启动时调用一次即可）。
+   * 全量对账：删掉形状坏掉的条目与**超过保留期**的条目，把近似计数校正为真实
+   * 条目数，再按上限裁剪。存储被外部改坏、计数漂移、或用户把保留期调短之后，
+   * 这是唯一的自愈入口（service worker 启动时与设置页改保留期后各调用一次）。
+   *
+   * 三步的顺序是有意的：
+   * 1. **先删形状坏掉的**（连译文都读不出来的记录）——它们没有可信的 `t`，不能参与 TTL 判定；
+   * 2. **再删过期的**（`now - t > ttlDays * 天`，`ttlDays === 0` 时整步跳过）；
+   * 3. **最后 `scanAndEvict`**：它重新枚举键并把 `jt:meta.n` 写成**真实条目数**，所以
+   *    上面两步删掉的条目不会让计数虚高（计数只决定"什么时候扫描淘汰"，虚高会让每次
+   *    写入都白扫一趟）。
+   *
+   * 时间戳坏掉（缺失 / 非有限数）的条目**不参与时间淘汰**：`readEntry` 会把它们记成
+   * `-Infinity` 只为"按最久未用淘汰"排序，若拿它减 `now` 会得到 `Infinity`、当场判过期——
+   * 那等于"读到一条 `t` 丢了的好译文就删掉"。译文有效就留着，交给条目上限去裁。
    */
   async prune(): Promise<void> {
     await this.queue(async () => {
       const keys = await this.entryKeys();
-      if (keys.length > 0) {
-        const raw = await this.area.get(keys);
-        const broken = keys.filter((key) => readEntry(raw[key]) === undefined);
-        if (broken.length > 0) await this.area.remove(broken);
+      if (keys.length === 0) {
+        await this.writeMeta(0);
+        return;
       }
+      const raw = await this.area.get(keys);
+      const broken = keys.filter((key) => readEntry(raw[key]) === undefined);
+      const drop = new Set(broken);
+      if (this.ttlDays > 0) {
+        const cutoff = this.now() - this.ttlDays * DAY_MS;
+        for (const key of keys) {
+          const entry = readEntry(raw[key]);
+          if (entry === undefined) continue;
+          if (!Number.isFinite(entry.t)) continue;
+          if (entry.t < cutoff) drop.add(key);
+        }
+      }
+      if (drop.size > 0) await this.area.remove([...drop]);
       await this.scanAndEvict();
     });
   }
@@ -216,6 +260,22 @@ export class TranslationCache {
     if (keys.length === 0) return 0;
     const raw = await this.area.get(keys);
     return keys.filter((key) => readEntry(raw[key]) !== undefined).length;
+  }
+
+  /**
+   * 删掉一条（T1 的 F1 回退用）：**幂等**，key 不存在时静默无事发生。
+   *
+   * 走 `queue` 而不是直接 `area.remove`：不变量 2（读-改-写必须串行）在这里同样成立——
+   * 一次删除与一次并发的 `putMany` 交错，留下的就是"刚删掉的坏译文又活过来"。
+   * 近似计数同步减一（下限 0）：它只决定"什么时候扫描淘汰"，`prune()` 会校正，
+   * 但删了条目却让计数继续虚高，会让下一次扫描白跑一趟。
+   */
+  async delete(hash: string): Promise<void> {
+    await this.queue(async () => {
+      await this.area.remove([this.entryKey(hash)]);
+      const count = await this.readMeta();
+      if (count > 0) await this.writeMeta(count - 1);
+    });
   }
 
   /** 删掉全部 `jt:` 前缀的键：条目、元数据，以及旧版本可能留下的别的 `jt:` 键。 */
@@ -329,5 +389,13 @@ export class TieredCache {
     if (items.size === 0) return;
     // 两层各自尽力而为，互不阻塞：会话层写失败不该连带丢掉持久层的那份。
     await Promise.all([this.session.putMany(items), this.persistent.putMany(items)]);
+  }
+
+  /**
+   * 两层各删一次（幂等）。**必须删两层**：只删会话层的话，下一次会话（或标签页重建）
+   * 又从持久层把那条坏译文读回来，回退就复发了。
+   */
+  async delete(hash: string): Promise<void> {
+    await Promise.all([this.session.delete(hash), this.persistent.delete(hash)]);
   }
 }

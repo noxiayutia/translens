@@ -68,7 +68,7 @@ describe('核验 1：可见性（含链接与图片的段落）', () => {
     const linkIdentity = link;
     const picIdentity = pic;
 
-    const { renderer, segments } = translateAll('translated-only', () => '请读这一页');
+    const { renderer, segments } = translateAll('translated-only', () => '请读{{1}}这一页{{2}}');
     expect(segments).toHaveLength(1);
     expect(segments[0].element).toBe(p);
 
@@ -132,7 +132,7 @@ describe('核验 1：可见性（含链接与图片的段落）', () => {
     const em = document.getElementById('e') as HTMLElement;
     const img = document.getElementById('i') as HTMLImageElement;
 
-    const { renderer } = translateAll('translated-only', () => '译文');
+    const { renderer } = translateAll('translated-only', () => '{{1}}译文{{2}}');
 
     const spans = Array.from(p.querySelectorAll('[data-jy-originals]')) as HTMLElement[];
     // 纯空白文本节点也留在原位，把搬走的断成几串：'Read + a' / b / em / ' now' 各一串。

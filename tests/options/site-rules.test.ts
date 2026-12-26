@@ -2,7 +2,8 @@
 /**
  * @vitest-environment jsdom
  *
- * §3.5 站点规则的**写入侧**：增删规则、域名规范化、非法形状拒绝、动作恒为 `never`。
+ * §3.5 站点规则的**写入侧**：增删规则、域名规范化、非法形状拒绝、动作四档
+ * （never / translate / content-only / full-page）。
  * 匹配语义本身（精确 / `*.` 通配 / 首条命中）在 `tests/core/site-rules.test.ts`，这里不重复。
  */
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -30,6 +31,12 @@ function patternOf(row: HTMLElement): HTMLInputElement {
   return input;
 }
 
+function actionOf(row: HTMLElement): HTMLSelectElement {
+  const select = row.querySelector<HTMLSelectElement>('.rule-action');
+  if (select === null) throw new Error('规则行缺 .rule-action');
+  return select;
+}
+
 function status(): HTMLElement {
   return pick<HTMLElement>('site-rules-status');
 }
@@ -50,20 +57,93 @@ beforeEach(() => {
 });
 
 describe('设置页：站点规则（写入侧）', () => {
-  it('按存储渲染，动作一律显示「永不翻译」，且**没有**可选的动作控件', async () => {
+  it('按存储渲染：动作是四档下拉，取值与存储一致', async () => {
     await seedSettings({
       siteRules: [
         { pattern: '*.bilibili.com', action: 'never' },
-        { pattern: 'docs.kernel.org', action: 'never' },
+        { pattern: 'docs.kernel.org', action: 'translate' },
+        { pattern: 'example.com', action: 'content-only' },
+        { pattern: 'full.example.com', action: 'full-page' },
       ],
     });
     await loadOptions();
 
-    expect(rows()).toHaveLength(2);
+    expect(rows()).toHaveLength(4);
     expect(patternOf(rowAt(0)).value).toBe('*.bilibili.com');
-    expect(rowAt(0).querySelector('[data-rule-action]')?.getAttribute('data-rule-action')).toBe('never');
-    // 规格 §5：**不给**「总是翻译」入口，连一个只有一项的下拉都不做。
-    expect(pick<HTMLElement>('site-rules-list').querySelectorAll('select')).toHaveLength(0);
+
+    const first = actionOf(rowAt(0));
+    expect(first.value).toBe('never');
+    expect(first.dataset.ruleAction).toBe('never');
+    // 四档全部进下拉，顺序固定。
+    expect(Array.from(first.options).map((option) => option.value)).toEqual([
+      'never',
+      'translate',
+      'content-only',
+      'full-page',
+    ]);
+    expect(Array.from(first.options).map((option) => option.textContent)).toEqual([
+      '永不翻译',
+      '总是翻译',
+      '仅翻正文',
+      '翻译整页',
+    ]);
+
+    // 存储里各档动作都要回填到对应选中态（不是一律显示"永不翻译"）。
+    expect(actionOf(rowAt(1)).value).toBe('translate');
+    expect(actionOf(rowAt(2)).value).toBe('content-only');
+    expect(actionOf(rowAt(2)).dataset.ruleAction).toBe('content-only');
+    expect(actionOf(rowAt(3)).value).toBe('full-page');
+    expect(actionOf(rowAt(3)).dataset.ruleAction).toBe('full-page');
+  });
+
+  it('把动作改成「总是翻译」即落盘，域名与动作一起写回', async () => {
+    await seedSettings({ siteRules: [{ pattern: 'example.com', action: 'never' }] });
+    await loadOptions();
+
+    const select = actionOf(rowAt(0));
+    select.value = 'translate';
+    select.dispatchEvent(bubble('change'));
+
+    await waitFor(async () => (await storedRules())[0]?.action === 'translate');
+    expect(await storedRules()).toEqual([{ pattern: 'example.com', action: 'translate' }]);
+    expect(status().dataset.kind).toBe('ok');
+  });
+
+  it('新增 content-only / full-page 规则并直读存储验证', async () => {
+    await seedSettings({ siteRules: [] });
+    await loadOptions();
+
+    pick<HTMLButtonElement>('add-rule').click();
+    actionOf(rowAt(0)).value = 'content-only';
+    commit(rowAt(0), 'docs.example.com');
+    await waitFor(async () => (await storedRules()).length === 1);
+    expect(await storedRules()).toEqual([{ pattern: 'docs.example.com', action: 'content-only' }]);
+
+    pick<HTMLButtonElement>('add-rule').click();
+    actionOf(rowAt(1)).value = 'full-page';
+    commit(rowAt(1), 'news.example.com');
+    await waitFor(async () => (await storedRules()).length === 2);
+    expect(await storedRules()).toEqual([
+      { pattern: 'docs.example.com', action: 'content-only' },
+      { pattern: 'news.example.com', action: 'full-page' },
+    ]);
+  });
+
+  it('编辑既有规则改成 content-only / full-page 即落盘', async () => {
+    await seedSettings({ siteRules: [{ pattern: 'example.com', action: 'never' }] });
+    await loadOptions();
+
+    const select = actionOf(rowAt(0));
+    select.value = 'content-only';
+    select.dispatchEvent(bubble('change'));
+    await waitFor(async () => (await storedRules())[0]?.action === 'content-only');
+    expect(await storedRules()).toEqual([{ pattern: 'example.com', action: 'content-only' }]);
+
+    const next = actionOf(rowAt(0));
+    next.value = 'full-page';
+    next.dispatchEvent(bubble('change'));
+    await waitFor(async () => (await storedRules())[0]?.action === 'full-page');
+    expect(await storedRules()).toEqual([{ pattern: 'example.com', action: 'full-page' }]);
   });
 
   it('加一条规则、填上域名即落盘，动作写的是 never', async () => {

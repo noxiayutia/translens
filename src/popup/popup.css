@@ -1,87 +1,78 @@
-/* src/popup/popup.css */
-/*
- * 弹窗样式。设计取向：干净、贴近浏览器原生——中性灰阶 + 单一强调色，层级靠字重/间距/留白，
- * 不靠颜色堆砌，这样它跟浏览器自带界面混在一起不突兀。
- *
- * 所有颜色都走下面的令牌，亮/暗两套只在 `:root` 与 `prefers-color-scheme: dark` 里各定义一次；
- * 正文里**不允许再出现硬编码颜色**，也不许用 `opacity` 当次级文字（暗色下对比度不可控）——
- * 次级文字一律用 `color: var(--text-2)` / `var(--text-3)`。
- *
- * 下拉框只美化**关闭状态**：展开面板由操作系统绘制，CSS 改不了。
- */
-
+/* 两个扩展页面共用同一套主题令牌。 */
 :root {
   color-scheme: light dark;
 
-  /* 下面这一组与 src/options/options.css 的 `:root` 必须逐字一致（两份 CSS 各写一份，
-     不引第三个文件：扩展页面只加载自己那一份，共用文件会凭空多一个构建期依赖）。 */
+  --sky: #fff6ea;
+  --success: #259860;
   --surface: #ffffff;
-  --surface-2: #f7f5f0; /* 暖纸白：页面底，呼应品牌 logo 的象牙画布 */
-  --surface-3: #efece4;
-  --border: rgba(0, 0, 0, 0.08);
-  --border-strong: rgba(0, 0, 0, 0.14);
-  --text: #1d1d1f;
-  --text-2: #6e6e73;
-  --text-3: #86868b;
-  --accent: #0d0d10; /* 碳黑：品牌主色，实心按钮与选中态 */
-  --accent-hover: #2b2b30; /* 黑底按钮的悬停只能往亮走 */
-  --accent-weak: rgba(13, 13, 16, 0.08);
-  --ok: #34c759;
+  --surface-2: #f8f8f6;
+  --surface-3: #f6f5f2;
+  --border: #e9e7e2;
+  --border-strong: #dedbd5;
+  --text: #242320;
+  --text-2: #595953;
+  --text-3: #72716b;
+  --accent: #c94e20;
+  --accent-hover: #ab3c13;
+  --accent-weak: #fff0e6;
+  --ok: #da5827;
   --danger: #ff3b30;
-  --on-accent: #f2efe6; /* 象牙白：碳黑按钮上的文字 */
-  /* 单元 D 新增（规格 §3.1）。每个都要么在暗色块里有值，要么进守卫的 NOT_A_COLOR 例外清单。 */
-  --link: #b3541e; /* 赤褐（品牌第三色）：文字链接专用，与实心按钮的碳黑 --accent 分职 */
-  --link-hover: #8f4116;
-  --ok-text: #248a3d; /* 绿色文字专用：--ok 的 #34c759 在浅底上约 2.2:1，读不清 */
-  --danger-text: #d70015; /* 红色文字专用（「删除」与错误状态行） */
-  --track-off: rgba(120, 120, 128, 0.32); /* iOS 开关关态轨道 */
-  --knob: #ffffff; /* 开关旋钮：亮暗同值（底下是 --track-off/--ok，不是深色文字底），走 NOT_A_COLOR 例外 */
-  --chip: rgba(120, 120, 128, 0.16); /* 徽章底、行内代码底 */
-  --hover: rgba(0, 0, 0, 0.035); /* 行/链接悬停底 */
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 6px 20px rgba(0, 0, 0, 0.05);
+  --on-accent: #ffffff;
+
+  --link: #b44419;
+  --link-hover: #973210;
+  --ok-text: #217653;
+  --danger-text: #d70015;
+  --track-off: #c3c3bf;
+  --knob: #ffffff;
+  --chip: rgba(120, 120, 128, 0.16);
+  --hover: rgba(0, 0, 0, 0.035);
+  --shadow-card: 0 2px 4px rgba(57, 45, 25, .025);
   --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-card: 18px;
+  --radius-md: 9px;
+  --radius-card: 16px;
   --radius-pill: 999px;
-  --ease: cubic-bezier(.32,.72,0,1); /* Apple 缓动（非颜色，例外清单） */
-  --dur: 200ms;
+  --ease: cubic-bezier(.32,.72,0,1);
+  --dur: 160ms;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
+    --sky: #30241e;
+    --success: #30d158;
     --surface: #1e1c19;
     --surface-2: #121110;
     --surface-3: #2a2724;
     --border: rgba(255, 255, 255, 0.12);
     --border-strong: rgba(255, 255, 255, 0.2);
-    --text: #f2efe6; /* 暗色下的正文直接用象牙白 */
+    --text: #f2efe6;
     --text-2: #a8a299;
     --text-3: #8b857c;
-    --accent: #f2efe6; /* 暗色反转：强调按钮变成象牙底 */
-    --accent-hover: #ffffff;
-    --accent-weak: rgba(242, 239, 230, 0.16);
-    --on-accent: #0d0d10; /* 象牙底按钮上的文字回到碳黑 */
-    --ok: #30d158;
+    --accent: #ff9669;
+    --accent-hover: #ffb394;
+    --accent-weak: #412c22;
+    --on-accent: #24160e;
+    --ok: #fa8753;
     --danger: #ff453a;
-    --link: #e08a5a; /* 赤褐提亮一档，暗底上才够对比度 */
+    --link: #e08a5a;
     --link-hover: #f0a678;
     --ok-text: #30d158;
     --danger-text: #ff453a;
     --track-off: rgba(120, 120, 128, 0.42);
     --chip: rgba(120, 120, 128, 0.32);
     --hover: rgba(255, 255, 255, 0.05);
-    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 6px 20px rgba(0, 0, 0, 0.4);
+    --shadow-card: 0 2px 4px rgba(0, 0, 0, .12);
   }
 }
 
 body {
-  width: 320px;
+  width: 332px;
   margin: 0;
   padding: 12px 14px 16px;
   font: 400 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC",
     "Microsoft YaHei", sans-serif;
   color: var(--text);
-  background: var(--surface);
+  background: var(--surface-2);
 }
 
 /* 键盘导航的统一焦点环。 */
@@ -98,31 +89,12 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 14px;
-  padding-bottom: 10px;
-  /* 极细分隔线，不用重边框。 */
-  border-bottom: 1px solid var(--border);
+  margin-bottom: 10px;
 }
 
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--text);
-}
-
-.brand-mark {
+.brand img {
   display: block;
-  width: 18px;
-  height: 18px;
-  flex: 0 0 auto;
-}
-
-.brand-name {
-  font-weight: 600;
+  width: 130px;
 }
 
 .icon-button {
@@ -148,8 +120,8 @@ body {
 
 .icon-button-mark {
   display: block;
-  width: 16px;
-  height: 16px;
+  width: 19px;
+  height: 19px;
 }
 
 /* ------------------------------------------------------------------ 主操作区 */
@@ -159,7 +131,7 @@ body {
   align-items: center;
   justify-content: center;
   width: 100%;
-  height: 38px;
+  height: 42px;
   padding: 0 12px;
   font: inherit;
   font-size: 14px;
@@ -167,7 +139,7 @@ body {
   color: var(--on-accent);
   background: var(--accent);
   border: none;
-  border-radius: var(--radius-pill);
+  border-radius: 11px;
   cursor: pointer;
   transition: background var(--dur) var(--ease), transform var(--dur) var(--ease);
 }
@@ -226,9 +198,8 @@ body {
 
 .status {
   min-height: 1.4em;
-  margin: 7px 0 14px;
-  /* 左内边距对齐主按钮的内边距（12px），不居中。 */
-  padding-left: 12px;
+  margin: 6px 0 10px;
+  text-align: center;
   font-size: 12px;
   line-height: 1.45;
   color: var(--text-3);
@@ -239,37 +210,41 @@ body {
 .group {
   display: flex;
   flex-direction: column;
+  border: 1px solid var(--border);
+  padding: 12px 14px;
+  background: var(--surface);
+  border-radius: 13px;
 }
 
 .group + .group {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
+  margin-top: 10px;
 }
 
 .group-title {
   margin: 0 0 9px;
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.04em;
-  color: var(--text-3);
+  color: var(--link);
 }
 
 /* ------------------------------------------------------------------ 行样式 */
 
 .field {
+  /* chevron 的形状（只有轮廓，颜色由上面那条 background 给）。 */
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='3 4.4 6 3.6' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 5.3 6 7.8 8.5 5.3'/%3E%3C/svg%3E");
   position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 10px;
+  margin-bottom: 7px;
 }
 
 .field > span {
   flex: 0 0 auto;
   font-size: 13px;
-  color: var(--text-2);
+  color: var(--text);
 }
 
 /*
@@ -294,11 +269,9 @@ body {
 }
 
 .field > select {
-  /* chevron 的形状（只有轮廓，颜色由上面那条 background 给）。 */
-  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='3 4.4 6 3.6' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 5.3 6 7.8 8.5 5.3'/%3E%3C/svg%3E");
   appearance: none;
   -webkit-appearance: none;
-  flex: 1 1 auto;
+  flex: 0 1 63%;
   min-width: 0;
   height: 30px;
   padding: 0 26px 0 8px;
@@ -419,6 +392,9 @@ body {
 
 /* ------------------------------------------------------------------ 提示 */
 
+.group > :last-child, .field:has(+ [hidden]:last-child) { margin-bottom: 0; }
+#site-rule-hint { margin-bottom: 9px; }
+.hint:empty { display: none; }
 .hint {
   display: flex;
   align-items: flex-start;

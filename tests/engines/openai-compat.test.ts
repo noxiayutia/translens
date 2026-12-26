@@ -68,6 +68,43 @@ describe('buildMessages', () => {
     expect(messages[0].content).toContain('DSH => DeepSeek Harness');
   });
 
+  /**
+   * T1：占位符规则**只在这批文本里真有占位符时**注入。
+   *
+   * 为什么必须"有才加"：绝大多数段落没有行内代码，给它们加一段"别动 `{{N}}`"的指令
+   * 是纯噪音，而提示词里每一句都在跟"译得准"抢注意力。反过来，"有占位符却不给规则"
+   * 会让模型把 `{{1}}` 当成待译文本 —— 那是本任务的头号风险。
+   */
+  describe('行内 token 占位符规则（T1）', () => {
+    const TOKEN_HINT = 'placeholder tokens of the exact form';
+
+    it('文本含 {{n}} 时给出"逐字复制占位符"的规则', () => {
+      const system = buildMessages(['Call {{1}} once per render.'], 'zh-Hans')[0].content;
+      expect(system).toContain(TOKEN_HINT);
+      expect(system).toContain('never translate, rewrite, remove, reorder or add any token');
+    });
+
+    it('文本不含占位符时不提这件事（不给纯文本段加噪音）', () => {
+      expect(buildMessages(['Hello world'], 'zh-Hans')[0].content).not.toContain(TOKEN_HINT);
+      expect(buildMessages(['Hello', 'World'], 'zh-Hans')[0].content).not.toContain(TOKEN_HINT);
+    });
+
+    it('多段里只要有一段含占位符就给规则（按批给，不按段给）', () => {
+      const system = buildMessages(['Hello world', 'Call {{1}} once'], 'zh-Hans')[0].content;
+      expect(system).toContain(TOKEN_HINT);
+    });
+
+    /** 规则是"追加"而不是"替换"：编号标记与术语表各自还在。 */
+    it('占位符规则不挤掉编号规则与术语表', () => {
+      const system = buildMessages(['Call {{1}} once', 'Call {{1}} twice'], 'zh-Hans', [
+        { from: 'DSH', to: 'DeepSeek Harness' },
+      ])[0].content;
+      expect(system).toContain(TOKEN_HINT);
+      expect(system).toContain('<<<N>>>');
+      expect(system).toContain('DSH => DeepSeek Harness');
+    });
+  });
+
   it('自定义提示词写进 system 消息', () => {
     const messages = buildMessages(['Hello'], 'zh-Hans', undefined, '保持技术术语不译');
     expect(messages[0].content).toContain('保持技术术语不译');
@@ -305,5 +342,38 @@ describe('openAiCompatEngine.translate', () => {
 
     await expect(openAiCompatEngine.translate(request(['A']), CONFIG)).resolves.toEqual(['你好']);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+it.each(['fetch', 'json'])('keeps AbortError silent during %s', async (stage) => {
+  const abort = () => { throw new DOMException('cancelled', 'AbortError'); };
+  vi.stubGlobal('fetch', async () => stage === 'fetch' ? abort() : { ok: true, status: 200, json: abort });
+  await expect(openAiCompatEngine.translate(request(['A']), CONFIG)).rejects.toMatchObject({ code: 'ABORTED' });
+});
+
+describe('inline stream compatibility', () => {
+  it('accepts ordinary JSON in one emission without a second fetch', async () => {
+    const fetcher = vi.fn(async (_url: string, _init: RequestInit) => chatResponse('译文'));
+    vi.stubGlobal('fetch', fetcher);
+    const delta = vi.fn();
+    const req = request(['text']);
+    expect(await openAiCompatEngine.translateStream!(req, CONFIG, delta)).toBe('译文');
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(fetcher.mock.calls[0][1].signal).toBe(req.signal);
+    expect(JSON.parse(String(fetcher.mock.calls[0][1].body)).stream).toBe(true);
+    expect(delta).toHaveBeenCalledExactlyOnceWith('译文');
+  });
+
+  it('retries without stream on incompatible endpoints', async () => {
+    const bodies: unknown[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      bodies.push(body.stream);
+      return body.stream ? new Response('stream unsupported', { status: 400 }) : chatResponse('ok');
+    });
+    const delta = vi.fn();
+    await openAiCompatEngine.translateStream!(request(['test']), CONFIG, delta);
+    expect(bodies).toEqual([true, undefined]);
+    expect(delta).toHaveBeenCalledExactlyOnceWith('ok');
   });
 });

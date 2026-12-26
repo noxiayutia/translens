@@ -229,7 +229,7 @@ describe('诊断模式：触发条件（必须仍走 isTrusted 闸门）', () =>
     expect(clipboardWrites).toHaveLength(0);
   });
 
-  it('页面还没翻译时也能跑：结论是"页面还没开始翻译"并提示按 Alt+T（不是"已采集"）', async () => {
+  it('页面还没翻译时也能跑：结论是"页面还没开始翻译"并提示按 Alt+W（不是"已采集"）', async () => {
     document.body.innerHTML = '<p id="p">Ready to deploy</p>';
     await import('../../src/content/index');
 
@@ -238,7 +238,7 @@ describe('诊断模式：触发条件（必须仍走 isTrusted 闸门）', () =>
     // 页面压根没翻译：说"已采集未翻译：宿主不存在"会把排查引向不存在的请求/渲染 bug（M1）。
     const text = toastText() ?? '';
     expect(text).toContain('还没开始翻译');
-    expect(text).toContain('Alt+T');
+    expect(text).toContain('Alt+W');
     expect(text).not.toContain('宿主不存在');
     expect(text).not.toContain('已采集');
   });
@@ -550,7 +550,7 @@ describe('诊断模式：结论与真实链路逐条对上（F1 / F2 / M1 / M3�
     expect(text).not.toContain('宿主不存在');
   });
 
-  it('M1①：完全没翻译的页面 → "页面还没开始翻译"并提示按 Alt+T', async () => {
+  it('M1①：完全没翻译的页面 → "页面还没开始翻译"并提示按 Alt+W', async () => {
     document.body.innerHTML = '<p id="p">Ready to deploy</p>';
     await import('../../src/content/index');
 
@@ -558,7 +558,7 @@ describe('诊断模式：结论与真实链路逐条对上（F1 / F2 / M1 / M3�
 
     const text = toastText() ?? '';
     expect(text).toContain('还没开始翻译');
-    expect(text).toContain('Alt+T');
+    expect(text).toContain('Alt+W');
     expect(text).not.toContain('宿主不存在');
     expect(text).not.toContain('已采集');
   });

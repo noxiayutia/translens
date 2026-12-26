@@ -1,8 +1,10 @@
 // src/content/selection.ts
 import { normalizeText } from '../core/lang';
 import { isEditable } from './extractor';
-import { hideTooltip, isEventInTooltip, isTooltipVisible, setActionLabel, showTooltip, type TooltipRect } from './tooltip';
+import { extractSelectionContext } from './selection-context';
+import { createTooltipOwner, isEventInTooltip, type TooltipRect } from './tooltip';
 import { PENDING_TEXT, type InlineTranslation, type InlineTranslator } from './inline-types';
+import { copyButton, inlineErrorContent, inlineThrowMessage } from './inline-request';
 
 /**
  * 划词翻译气泡。
@@ -82,10 +84,11 @@ function isOwnOverlay(element: Element | null): boolean {
 }
 
 /** 从 window.getSelection() 读出一份可翻译的划词；不合法返回 null。 */
-function readSelection(): { text: string; rect: TooltipRect } | null {
+function readSelection(): { text: string; rect: TooltipRect; context?: string } | null {
   const selection = window.getSelection();
   if (selection === null || selection.rangeCount === 0) return null;
-  const text = normalizeText(selection.toString());
+  const rawText = selection.toString();
+  const text = normalizeText(rawText);
   if (text === '' || text.length > MAX_CHARS) return null;
   // 选区起点落在插件自己的浮层里：那不是页面内容，不翻。
   const anchorElement = selectionEndpointElement(selection.anchorNode);
@@ -102,55 +105,43 @@ function readSelection(): { text: string; rect: TooltipRect } | null {
   if (focusElement !== null && isOwnOverlay(focusElement)) return null;
   if (focusElement !== null && isEditable(focusElement)) return null;
   const range = selection.getRangeAt(0);
-  return { text, rect: rectFromRange(range) };
-}
-
-/**
- * 复制译文。分层守卫不管 src/content，这里用 `navigator` 是正当的：
- * 剪贴板是用户点「复制」这一动作的直接后果，没有别的通道可走。
- * 非安全上下文里 `navigator.clipboard` 根本不存在——如实降级成一条提示，不静默。
- *
- * 文案一律走 `setActionLabel`：按钮里还有图标，直接写 `button.textContent` 会把图标抹掉。
- */
-function copyTranslation(text: string, button: HTMLButtonElement): void {
-  const clipboard = navigator.clipboard;
-  if (clipboard === undefined) {
-    setActionLabel(button, '复制不可用');
-    return;
-  }
-  clipboard.writeText(text).then(
-    () => {
-      setActionLabel(button, '已复制');
-    },
-    () => {
-      setActionLabel(button, '复制失败');
-    },
-  );
+  // 在选区当下把周围原句快照下来：小气泡可能停留在页面上，等用户悬停/点击时 DOM 早已变化。
+  const context = extractSelectionContext(range, rawText);
+  return { text, rect: rectFromRange(range), ...(context === undefined ? {} : { context }) };
 }
 
 export function createSelectionTranslator(deps: SelectionDeps): SelectionController {
   const delayMs = deps.hoverDelayMs ?? DEFAULT_HOVER_DELAY_MS;
   let enabled = false;
   let generation = 0;
+  let activeRequest: AbortController | null = null;
+
+  function abortActiveRequest(): void {
+    const controller = activeRequest;
+    activeRequest = null;
+    if (controller !== null && !controller.signal.aborted) controller.abort();
+  }
+
+  /**
+   * 划词与悬停共用浮层的唯一所有者：被悬停/直接 show 替换、或用户点外部/Escape/滚动关闭时，
+   * 同步释放租约——这里立刻 abort 在飞请求并推进世代，迟到的增量与结果都作废。
+   */
+  const owner = createTooltipOwner(() => {
+    generation += 1;
+    abortActiveRequest();
+  });
 
   /** 第三屏：译文 + 唯一的实心主按钮「复制」。失败态只有错误文案，不挂按钮（没东西可复制）。 */
   function showTranslation(rect: TooltipRect, translation: InlineTranslation): void {
     if (translation.ok) {
-      showTooltip(rect, {
+      owner.update(rect, {
         text: translation.text,
-        buttons: [
-          {
-            label: '复制',
-            variant: 'primary',
-            icon: 'copy',
-            onClick: (button) => copyTranslation(translation.text, button),
-          },
-        ],
+        buttons: [copyButton(translation.text)],
       });
       return;
     }
     // 后台/网络失败：气泡里显示错误文案，不静默（失败态没有可复制的东西，不挂按钮）。
-    showTooltip(rect, { text: translation.message, state: 'error' });
+    owner.update(rect, { text: translation.message, state: 'error' });
   }
 
   /**
@@ -159,21 +150,49 @@ export function createSelectionTranslator(deps: SelectionDeps): SelectionControl
    * `generation` 由调用方决定：小气泡那一条沿用**弹出它的那一代**（停留与请求属于同一次划词），
    * 右键菜单那一条自己先推进一代（见 {@link translateNow}）。
    */
-  function sendRequest(text: string, rect: TooltipRect): void {
+  function sendRequest(text: string, rect: TooltipRect, context?: string): void {
+    abortActiveRequest();
     const mine = generation;
-    showTooltip(rect, { text: PENDING_TEXT, state: 'pending' });
-    const present = (result: InlineTranslation): void => {
-      // 更新的划词/还原已经发生，或用户已把气泡关掉（点外部/Escape/滚动）：结论丢弃。
-      if (mine !== generation || !isTooltipVisible()) return;
-      showTranslation(rect, result);
+    const controller = new AbortController();
+    activeRequest = controller;
+    owner.show(rect, { text: PENDING_TEXT, state: 'pending' });
+    let partial = '';
+    let finished = false;
+    const current = (): boolean =>
+      !finished &&
+      mine === generation &&
+      activeRequest === controller &&
+      !controller.signal.aborted &&
+      owner.isActive();
+    const settle = (): void => {
+      finished = true;
+      if (activeRequest === controller) activeRequest = null;
     };
-    void deps.translate(text).then(
-      present,
+    const onDelta = (delta: string): void => {
+      if (!current() || typeof delta !== 'string' || delta === '') return;
+      partial += delta;
+      owner.append(delta);
+    };
+    void deps.translate(text, {
+      signal: controller.signal,
+      onDelta,
+      ...(context === undefined ? {} : { context }),
+    }).then(
+      (result) => {
+        // 更新的划词/还原已经发生，或用户已把气泡关掉（点外部/Escape/滚动）：结论丢弃。
+        if (!current()) return;
+        settle();
+        if (result.ok) {
+          showTranslation(rect, result);
+          return;
+        }
+        // 流式已经到达了一部分时，保留已有译文并在下方展示轻量错误提示（不挂复制按钮）。
+        owner.update(rect, inlineErrorContent(partial, result.message));
+      },
       (raw: unknown) => {
-        present({
-          ok: false,
-          message: `翻译失败：${raw instanceof Error ? raw.message : String(raw)}`,
-        });
+        if (!current()) return;
+        settle();
+        owner.update(rect, inlineErrorContent(partial, inlineThrowMessage(raw)));
       },
     );
   }
@@ -182,7 +201,8 @@ export function createSelectionTranslator(deps: SelectionDeps): SelectionControl
    * 第一段：只弹小气泡，零请求。进第二段有两条路——指针停在上面满延时（`hoverIntent`，
    * 机制住在浮层里），或点这颗圆点本身（纯悬停对键盘用户是死路，这是确定入口）。
    */
-  function showChip(text: string, rect: TooltipRect): void {
+  function showChip(text: string, rect: TooltipRect, context?: string): void {
+    abortActiveRequest();
     const mine = ++generation;
     /**
      * 世代不等 ⇒ 这一次停留属于**已经被换掉的那个小气泡**（换选区、页面还原 `reset()` 都算——
@@ -190,10 +210,10 @@ export function createSelectionTranslator(deps: SelectionDeps): SelectionControl
      * 指针再进再出也不会补发第二次。
      */
     const fire = (): void => {
-      if (mine !== generation) return;
-      sendRequest(text, rect);
+      if (mine !== generation || !owner.isActive()) return;
+      sendRequest(text, rect, context);
     };
-    showTooltip(rect, {
+    owner.show(rect, {
       // 圆点上没有任何文字：.jy-text 留空（它仍是常驻活区，节点不换；空活区不播报）。
       text: '',
       variant: 'chip',
@@ -205,9 +225,10 @@ export function createSelectionTranslator(deps: SelectionDeps): SelectionControl
   }
 
   /** 立刻翻译：不经过小气泡。右键菜单的每一项都是用户逐次明确的动作，不该再问第二次。 */
-  function translateNow(text: string, rect: TooltipRect): void {
+  function translateNow(text: string, rect: TooltipRect, context?: string): void {
+    abortActiveRequest();
     generation += 1;
-    sendRequest(text, rect);
+    sendRequest(text, rect, context);
   }
 
   function onMouseup(event: MouseEvent): void {
@@ -234,11 +255,12 @@ export function createSelectionTranslator(deps: SelectionDeps): SelectionControl
     if (isEventInTooltip(event)) return;
     const selection = readSelection();
     if (selection === null) return;
-    showChip(selection.text, selection.rect);
+    showChip(selection.text, selection.rect, selection.context);
   }
 
   function resetState(): void {
     generation += 1;
+    abortActiveRequest();
   }
 
   return {
@@ -252,7 +274,7 @@ export function createSelectionTranslator(deps: SelectionDeps): SelectionControl
       enabled = false;
       document.removeEventListener('mouseup', onMouseup, true);
       resetState();
-      hideTooltip();
+      owner.hide();
     },
     translateFromMenu(fallbackText: unknown) {
       // **这里不需要（也拿不到）isTrusted 检查**：这条路径的触发源是 Chrome 自己的
@@ -262,7 +284,11 @@ export function createSelectionTranslator(deps: SelectionDeps): SelectionControl
       // 带过来的 `info.selectionText`——那是浏览器引擎报告的选择状态，不是页面投递的参数。
       const selection = readSelection();
       if (selection !== null) {
-        translateNow(selection.text, selection.rect);
+        // 菜单的文本由浏览器报告（payload）；只有它与当前真实选区的规范化文本一致时，
+        // 才把从真实选区提取的上下文挂上去——否则上下文描述的是另一段文字。
+        const supplied = typeof fallbackText === 'string' ? normalizeText(fallbackText) : '';
+        const context = supplied !== '' && normalizeText(selection.text) === supplied ? selection.context : undefined;
+        translateNow(selection.text, selection.rect, context);
         return;
       }
       const text = typeof fallbackText === 'string' ? normalizeText(fallbackText) : '';

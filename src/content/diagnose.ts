@@ -33,10 +33,12 @@ import {
   isBlockBoundary,
   isEditable,
   isHidden,
+  locatePageChrome,
   MAX_WRAPPER_DEPTH,
   type ExtractorOptions,
   type StyleLookup,
 } from './extractor';
+import { isBlockMathElement, locateMathElement } from './math';
 import { FULL_RESCAN_MAX_ELEMENTS, type IncrementalStats } from './observer';
 import { toast } from './toast';
 
@@ -51,6 +53,10 @@ export type DiagnoseReason =
   | 'editable'
   /** 不可见（`display:none` / `visibility` / `hidden` / `aria-hidden`）。 */
   | 'hidden'
+  /** 数学公式：块级公式整块跳过、行内公式按占位符保护。 */
+  | 'math-formula'
+  /** 页面框架噪音（导航 / 页脚 / 侧边栏 / 顶层横幅）：整页模式开启跳过时整棵子树不采。 */
+  | 'page-chrome'
   /** 元素自身或祖先带 `data-jy-translated`：已经被当作整段处理过。 */
   | 'already-translated'
   /** 会下钻到子元素：这一级不是段落，真正该看的是子元素。 */
@@ -137,6 +143,54 @@ export interface Diagnosis {
   options: ExtractorOptions | null;
   /** 观察者读数快照；接线层没给就是 null。 */
   stats: IncrementalStats | null;
+  /**
+   * 本轮生效的开关（T1 / T4）。只放"会改变采集/渲染结果"的那些——
+   * 诊断面板要回答"为什么这段没按我预期翻"，开关状态是这个问题的第一层答案。
+   */
+  flags: {
+    /** 行内 token 开关：false = 本页按 v0.1.0 的行为送翻（句子里的 `<code>` 整块不进段）。 */
+    inlineTokenEnabled: boolean;
+    /** 仅正文开关（T4）：true = 采集根被换成正文容器，容器之外的内容本轮不采。 */
+    mainContentOnly: boolean;
+    /** 选根的那一行理由（{@link MainContentFlag.reason}）。 */
+    mainContentReason: string;
+    /** 整页模式跳过页面框架开关：true = 导航 / 页脚 / 侧边栏 / 顶层横幅本轮整棵子树不采。 */
+    skipPageChrome: boolean;
+  };
+  /**
+   * 占位符回退计数（T1）：译文里的 `{{n}}` 与送出去的对不上的**段数**。
+   *
+   * 它是"要不要换占位符协议"的唯一判据（回退率 > 5% 就该换，见应用版 T1 风险第 1 条），
+   * 所以必须报出来，哪怕今天的落点还没定（F1/F2 未拍板）。
+   */
+  tokenFallback: number;
+  /**
+   * F1 回退时发的 `CACHE_DELETE` 没送达的次数。
+   *
+   * 与 {@link tokenFallback} 是一对：回退了 N 段、其中 M 段的坏译文没从缓存里删掉，
+   * 那 M 段就还会"翻出来又回退"直到条目过期。它是清理动作的读数，**不是故障**——
+   * 删缓存失败不影响这一页的显示。
+   */
+  cacheDeleteFailed: number;
+}
+
+/**
+ * 正文识别的读数（T4）：开关状态 + 选根的那一行理由。
+ *
+ * 两半都不能少：只有布尔量时，用户问"为什么这页只翻了半截"拿不到任何线索；
+ * 只有理由时又看不出"这一轮到底开没开"——而**开关关着时的理由同样是 `body`**，
+ * 光看理由会把"整页采集"误读成"正文识别判错了"。
+ */
+export interface MainContentFlag {
+  /** true = 采集根被换成正文容器（仅正文）；false = 整页采集。 */
+  enabled: boolean;
+  /**
+   * 一行理由，形如 `article · score 0.83 · text 8421 · link 0.02`；
+   * 关着时是 `body · text 1234`（根本身，不带开关那半句——那半句由 `enabled` 负责）。
+   * 范围来自弹窗临时切换或站点规则时，末尾会追加来源说明（`· 本页临时切换` /
+   * `· 站点规则 content-only` / `· 站点规则 full-page`）。
+   */
+  reason: string;
 }
 
 /** 诊断的依赖：全部由内容脚本注入，本模块不自己去读页面状态。 */
@@ -147,10 +201,27 @@ export interface DiagnoseDeps {
    */
   scanOptions(): ExtractorOptions | null;
   /**
+   * 本轮正文识别的读数（T4）。**必填**：接线层永远有答案（页面没翻译过时是设置默认档 +
+   * "本轮未开始"），所以这里**不做**"没接线就给个兜底"——那样"没接这条线"会冒充成一个
+   * 开关状态，而开关状态是诊断最不该撒谎的字段（见过 `tokenFallback` 那条：它的兜底 0
+   * 之所以成立，是因为"没接线"与"回退 0 段"在那时**真的等价**，这里不等价）。
+   */
+  mainContent(): MainContentFlag;
+  /**
    * 观察者读数（增量层的状态）。`() => null` = 没有观察者信息（诊断的分析内核
    * 与观察者无关，纯分析场景就该拿到 null，而不是被迫编一份假读数）。
    */
   stats(): IncrementalStats | null;
+  /**
+   * 占位符回退计数（T1）。可选：接线层没给就是 0——
+   * "没接这条线"与"回退了 0 段"在今天等价（回退分支还没拍板），不编一个数填进去。
+   */
+  tokenFallback?(): number;
+  /**
+   * 删缓存失败的累计次数（F1 回退时发的 `CACHE_DELETE` 没送达）。可选：没接就是 0——
+   * "没接这条线"与"一次都没失败"在今天等价，不编一个数填进去。
+   */
+  cacheDeleteFailed?(): number;
 }
 
 /**
@@ -378,6 +449,28 @@ function classify(
     };
   }
 
+  // 3.5 数学公式：块级公式整块跳过；行内公式按占位符保护。判据与采集端共用 `math.ts`。
+  const mathEl = locateMathElement(element);
+  if (mathEl !== undefined) {
+    return {
+      reason: 'math-formula',
+      detail: isBlockMathElement(mathEl, styleOf) ? '块级公式整块跳过' : '行内公式按占位符保护',
+      reportAs: mathEl,
+    };
+  }
+
+  // 3.6 页面框架噪音：只在整页模式开启跳过时成立（缺省 false 的旧路径不报）。
+  if (options?.skipPageChrome === true) {
+    const chromeEl = locatePageChrome(element);
+    if (chromeEl !== undefined) {
+      return {
+        reason: 'page-chrome',
+        detail: chromeEl === element ? `自身 ${describeElement(chromeEl)}` : `祖先 ${describeElement(chromeEl)}`,
+        reportAs: chromeEl,
+      };
+    }
+  }
+
   // 4. 被跳过的标签：表单控件的值、code/pre、svg 等（按钮**不在**名单里，
   //    它承载的正是界面上最该翻的字）。**沿祖先链查**——祖先被跳过时整棵子树在采集端
   //    永远不会被访问，只看点击处自己就会把"这一段根本不存在"误报成"采了没渲染"。
@@ -447,7 +540,7 @@ function classify(
   if (ownerHost === undefined) {
     // 三种"没翻译"在这里分开（见 M1）：页面没开翻译 / 这一段还没进过账本 / 真的采了没渲染。
     // 合成一句"已采集未翻译"会把前两种也指去查请求与渲染——那是两个不存在的 bug。
-    if (!pageTranslated) return { reason: 'page-idle', detail: '按 Alt+T 开始翻译整页' };
+    if (!pageTranslated) return { reason: 'page-idle', detail: '按 Alt+W 开始翻译整页' };
     if (!wasCollected(owner)) {
       // 闸门（见 locateDrillBreak）："不在账本"有两种成因，下一步完全不同——
       // 增量轮还没轮到 = 等一下就好；下钻通路从根上就断 = 等多久都没用。
@@ -474,6 +567,8 @@ const REASON_LABEL: Record<DiagnoseReason, string> = {
   'own-overlay': '插件自己的浮层，本就不该翻',
   editable: '可编辑区域，有意跳过',
   hidden: '未采集：不可见',
+  'math-formula': '未采集：数学公式跳过',
+  'page-chrome': '未采集：导航/页脚区域跳过',
   'already-translated': '已翻译',
   'drills-down': '这里不是段落，点更里面的元素',
   noise: '未采集：文本不合格',
@@ -546,6 +641,17 @@ export function diagnoseElement(target: EventTarget, deps: DiagnoseDeps): Diagno
   const styleOf = createStyleLookup();
   const options = deps.scanOptions();
   const stats = deps.stats();
+  // 开关快照与回退计数：一次诊断只取一次，两条 return 路径共用（否则"没定位到元素"那一条
+  // 会报出另一套开关状态，用户按它改设置却改不动真正的采集行为）。
+  const mainContent = deps.mainContent();
+  const flags = {
+    inlineTokenEnabled: options?.inlineTokenEnabled !== false,
+    mainContentOnly: mainContent.enabled,
+    mainContentReason: mainContent.reason,
+    skipPageChrome: options?.skipPageChrome === true,
+  };
+  const tokenFallback = deps.tokenFallback?.() ?? 0;
+  const cacheDeleteFailed = deps.cacheDeleteFailed?.() ?? 0;
 
   const levels: DiagnoseLevel[] = [];
   let level: DiagnoseLevel | null = null;
@@ -589,6 +695,9 @@ export function diagnoseElement(target: EventTarget, deps: DiagnoseDeps): Diagno
       levels,
       options,
       stats,
+      flags,
+      tokenFallback,
+      cacheDeleteFailed,
     };
   }
 
@@ -607,6 +716,9 @@ export function diagnoseElement(target: EventTarget, deps: DiagnoseDeps): Diagno
     levels,
     options,
     stats,
+    flags,
+    tokenFallback,
+    cacheDeleteFailed,
   };
 }
 
@@ -630,6 +742,18 @@ export function formatClipboard(diagnosis: Diagnosis, now = Date.now()): string 
     `【TransLens 诊断】${diagnosis.finding.text}`,
     `元素：${diagnosis.level === null ? '（未定位）' : describePath(diagnosis)}`,
     context,
+    // T1：开关状态与占位符回退数。前者解释"这段为什么没按我预期翻"，
+    // 后者是"要不要换占位符协议"的判据（回退率 > 5% 换协议，见应用版 T1 风险第 1 条）。
+    // 开关**连字段名一起写**（`inlineTokenEnabled=false` 而不是"行内 token 关"）：
+    // 这行会被粘进 issue，`grep` 得到的一行必须是字段级的，不能让人再猜一次它对应哪个设置。
+    //
+    // 删缓存失败**只在非 0 时追加**：绝大多数诊断里它是 0，多写一句"缓存删除失败 0 次"
+    // 只会把这行挤长，而这一行的读者是在找异常项的人。
+    `开关：inlineTokenEnabled=${diagnosis.flags.inlineTokenEnabled ? 'true' : 'false'}（行内 token ${diagnosis.flags.inlineTokenEnabled ? '开' : '关'}）· 占位符回退 ${String(diagnosis.tokenFallback)} 段${diagnosis.cacheDeleteFailed > 0 ? ` · 缓存删除失败 ${String(diagnosis.cacheDeleteFailed)} 次` : ''}`,
+    // T4：正文识别单独一行（不并入上面那行"开关"）——那一行已经挤了三个数，
+    // 而"只翻了半截"的排查要看的是**根选成了什么**，它需要自己一行的宽度。
+    // 理由原文带分数与文本长度，同样是字段级可 grep 的一行。
+    `正文：mainContentOnly=${diagnosis.flags.mainContentOnly ? 'true' : 'false'}（${diagnosis.flags.mainContentOnly ? '仅正文' : '整页'}）· ${diagnosis.flags.mainContentReason}`,
     observerLine(diagnosis.stats, now),
   ].join('\n');
 }

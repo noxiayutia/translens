@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><title>TransLens</title><rect width="256" height="256" rx="57.6" fill="#FFF6EA"/><g transform="translate(38.4 38.4) scale(0.7)">
+  
+  <path fill="#D95823" d="M0 96A64 64 0 0 1 64 32H256A64 64 0 0 1 192 96H153.901L80 224H64V96Z"/>
+  <path fill="#F58038" d="M176 113.149V160H240A64 64 0 0 1 176 224H112Z"/>
+</g></svg>

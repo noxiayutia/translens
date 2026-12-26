@@ -23,6 +23,7 @@ import {
   fieldOf,
   jsonResponse,
   loadOptions,
+  mountServiceWorker,
   pick,
   profileRows,
   profileSeed,
@@ -34,7 +35,6 @@ import {
   settle,
   waitFor,
 } from './harness';
-import { NO_ENGINE_PROBLEM } from '../../src/shared/settings';
 
 const CUSTOM_ORIGIN_PATTERN = 'https://api.example.com/*';
 
@@ -115,10 +115,10 @@ describe('状态点的记录：读取与脏数据', () => {
     // 只红 6 条，绿的正是本条与上面那条纯存储的）。原来这里钉的是"内置免费引擎那一行**每次重绘
     // 都会画出来**"——那一行随单元 E 删掉了，**承重的读数必须换一个，不许直接删**：
     // 本用例没 seed 任何设置，`engineId` 是默认的 `''`，于是 `mount` 一定会把
-    // `#engine-hint` 写成那句"没有可用引擎"。它同样是"渲染真的发生了"的证据
+    // `#engine-hint` 写成添加服务商档案的提示。它同样是"渲染真的发生了"的证据
     // （`mount` 里不调用 `renderEngineHint` → 这个节点还是 HTML 里的空串 → 红）。
     expect(profileRows()).toHaveLength(0);
-    expect(pick<HTMLElement>('engine-hint').textContent).toBe(NO_ENGINE_PROBLEM);
+    expect(pick<HTMLElement>('engine-hint').textContent).toContain('添加服务商档案');
   });
 
   it('两次并发写不互相吞：读-改-写按存储区串行（`Promise.all` 形态）', async () => {
@@ -167,6 +167,7 @@ describe('状态点三态', () => {
     chromeStub.permissions.grantedOrigins.add(CUSTOM_ORIGIN_PATTERN);
     await seedSettings({ engineId: 'p-a', profiles: [profileSeed({ apiKey: 'sk-a' })] });
     await loadOptions();
+    await mountServiceWorker();
 
     profileRows()[0].querySelector<HTMLButtonElement>('[data-action="toggle"]')!.click();
     const editor = profileRows()[0].querySelector('.profile-editor') as Element;
@@ -195,6 +196,7 @@ describe('状态点三态', () => {
     chromeStub.permissions.grantedOrigins.add(CUSTOM_ORIGIN_PATTERN);
     await seedSettings({ engineId: 'p-a', profiles: [profileSeed({ apiKey: 'sk-a' })] });
     await loadOptions();
+    await mountServiceWorker();
     chromeStub.storage.session.set = async () => {
       throw new Error('会话存储满了');
     };
@@ -234,6 +236,7 @@ describe('状态点三态', () => {
     // **别把它读成"这里有一个必红的守卫"**。
     await seedSettings({ engineId: 'p-a', profiles: [profileSeed()] });
     await loadOptions();
+    await mountServiceWorker();
 
     // `__new__` 是草稿哨兵（与 `options.test.ts` 同一个字面量：它不导出，按契约写死）。
     pick<HTMLButtonElement>('add-profile').click();
@@ -266,6 +269,7 @@ describe('状态点三态', () => {
     chromeStub.permissions.grantedOrigins.add(CUSTOM_ORIGIN_PATTERN);
     await seedSettings({ engineId: 'p-a', profiles: [profileSeed({ apiKey: secret })] });
     await loadOptions();
+    await mountServiceWorker();
 
     rowOf('p-a').querySelector<HTMLButtonElement>('[data-action="toggle"]')!.click();
     const editor = editorOf('p-a');
@@ -294,6 +298,7 @@ describe('状态点三态', () => {
     chromeStub.permissions.grantedOrigins.add(CUSTOM_ORIGIN_PATTERN);
     await seedSettings({ engineId: 'p-a', profiles: [profileSeed({ apiKey: secret })] });
     await loadOptions();
+    await mountServiceWorker();
 
     rowOf('p-a').querySelector<HTMLButtonElement>('[data-action="toggle"]')!.click();
     actionButton(editorOf('p-a'), 'test-profile').click();
@@ -316,6 +321,7 @@ describe('状态点三态', () => {
     chromeStub.permissions.grantedOrigins.add(CUSTOM_ORIGIN_PATTERN);
     await seedSettings({ engineId: 'p-a', profiles: [profileSeed({ apiKey: shortKey })] });
     await loadOptions();
+    await mountServiceWorker();
 
     rowOf('p-a').querySelector<HTMLButtonElement>('[data-action="toggle"]')!.click();
     const editor = editorOf('p-a');
@@ -374,6 +380,7 @@ describe('档案记录键的形状（`p:` 前缀与档案 id 是两个概念）'
       profiles: [profileSeed({ id: dirtyId, label: '长得像记录键的档案' })],
     });
     await loadOptions();
+    await mountServiceWorker();
 
     rowOf(dirtyId).querySelector<HTMLButtonElement>('[data-action="toggle"]')!.click();
     actionButton(editorOf(dirtyId), 'test-profile').click();

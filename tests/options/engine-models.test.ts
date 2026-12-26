@@ -473,6 +473,8 @@ describe('测试连接：没有当前模型时零请求', () => {
 
     expect(engineStatus().textContent).toContain('还没有模型');
     expect(fetchSpy).not.toHaveBeenCalled();
+    // 本地收口：连 TEST_CONNECTION 消息都不发（零请求、零后台往返）。
+    expect(chromeStub.runtime.sentMessages).toEqual([]);
   });
 });
 

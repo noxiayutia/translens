@@ -35,18 +35,24 @@
 // 不变量（`activeModel === '' || models.includes(activeModel)`）因此**按构造**成立。
 // 有一处对参考图的**有意偏离**要记着：折叠行保留了次级 meta（地址 · 当前模型）——
 // 5 个档案时"哪个档案打哪个地址、用哪个模型"是一眼就该看见的信息（规格 §6.1）。
-import { OPENAI_COMPAT_ENGINE_ID } from '../../engines/registry';
-import { toEngineError, type EngineConfig, type Translator } from '../../engines/types';
+import { getEngine, OPENAI_COMPAT_ENGINE_ID } from '../../engines/registry';
 import {
   hasHostPermission,
   originPattern,
   requestHostPermission,
 } from '../../shared/host-permission';
-import { MSG, type FetchModelsResponse } from '../../shared/messages';
+import {
+  MSG,
+  type FetchModelsResponse,
+  type TestConnectionMessage,
+  type TestConnectionResponse,
+} from '../../shared/messages';
 import {
   DEFAULT_SETTINGS,
   PROVIDER_PRESETS,
   NO_ENGINE_PROBLEM,
+  NO_MODEL_PROBLEM,
+  UNKNOWN_KIND_PROBLEM,
   createProfileId,
   firstUsableProfileId,
   isAllowedBaseUrl,
@@ -55,15 +61,13 @@ import {
   type EngineProfile,
   type Settings,
 } from '../../shared/settings';
-import { describe, element, fillSelect, requireWithin, runSafely, setStatus, type StatusKind } from '../dom';
+import { describe, element, fillSelect, requireWithin, runSafely, setStatus } from '../dom';
 // 状态点的记录（§4.3）：独立于 `store.ts` 的会话内记忆，见 `engine-health.ts` 顶部的说明。
 import {
   forgetEngineHealth,
   loadEngineHealth,
   profileHealthKey,
   profileIdFromHealthKey,
-  redactSecret,
-  saveEngineHealth,
   type EngineHealth,
 } from '../engine-health';
 // 这句话只有一个来源：`store.ts` 导出的 `NOT_LOADED`。
@@ -80,12 +84,6 @@ const NEW_DRAFT_ID = '__new__';
 
 /** 测试连接发出去的文本：够短（一次请求几乎不花额度），又能验证整条链路。 */
 const TEST_TEXT = 'hello';
-
-/**
- * 测试连接的超时。这是用户按下去就盯着看的一次交互，不能像页面翻译那样给 60 秒；
- * 20 秒足够一次真实往返 + 调度器/引擎的一轮退避，再久用户只会以为按钮坏了。
- */
-const TEST_TIMEOUT_MS = 20_000;
 
 /** 当前展开编辑的档案 id（或 NEW_DRAFT_ID）；null = 全部收起。一次只展开一个。 */
 let expandedId: string | null = null;
@@ -301,7 +299,7 @@ function applyTriggerState(trigger: Element, expanded: boolean): void {
   else trigger.textContent = label;
 }
 
-function buildEditor(id: string, profile: EngineProfile | undefined): HTMLElement {
+function buildEditor(profile: EngineProfile | undefined): HTMLElement {
   const editor = element('div', 'profile-editor');
 
   const labelField = element('label', 'field');
@@ -481,7 +479,7 @@ function buildProfileRow(ctx: SectionContext, id: string): HTMLElement {
   }
 
   row.append(grow, rowActions);
-  if (expanded) row.append(buildEditor(id, isNew ? undefined : profile));
+  if (expanded) row.append(buildEditor(isNew ? undefined : profile));
   return row;
 }
 
@@ -553,7 +551,7 @@ function applyExpansion(ctx: SectionContext): void {
     const existing = row.querySelector('.profile-editor');
     if (expanded && existing === null) {
       const profile = id === NEW_DRAFT_ID ? undefined : snapshot.profiles.find((item) => item.id === id);
-      const editor = buildEditor(id, profile);
+      const editor = buildEditor(profile);
       // **先恢复暂存、再插进 DOM**：用户看到的第一帧就是他离开时的样子，不会闪一下空表单。
       restoreEditor(id, editor);
       row.append(editor);
@@ -590,16 +588,7 @@ function renderProfiles(ctx: SectionContext): void {
   }
 }
 
-/**
- * 档案区顶部的说明（选择器的真相在弹窗，这里如实指路）。两种情形，判据都是 `resolveEngine`：
- * - `engine === null`（含首装、含失效 engineId）→ **`NO_ENGINE_PROBLEM` 原样**。这句话由
- *   `resolveEngine` 产出（唯一来源），这里只负责显示。设置页的空态就是"这句话 + 页面上现成的
- *   「+ 新增档案」按钮"——**不新增空态 DOM、不预置草稿行**（预置草稿行 = 预置了半个档案骨架）。
- * - 命中档案 → 那句"当前在用档案「X」…"（原样保留）。
- *
- * 旧实现在失效 `engineId` 下显示的是「当前在用免费接口（零配置）…」——那句在删掉引擎之后
- * 彻底不成立，而且它今天就在误导（用户以为自己没配任何东西却"在用免费接口"）。
- */
+/** 设置页直接提供新增入口，其他错误保留引擎返回的具体原因。 */
 function renderEngineHint(ctx: SectionContext): void {
   const snapshot = ctx.settings();
   if (snapshot === null) return;
@@ -607,12 +596,14 @@ function renderEngineHint(ctx: SectionContext): void {
   if (engine === null) {
     // `engine === null` ⇒ `problem` 必定有值（`resolveEngine` 的第 2 条规则）；类型系统看不出
     // 这层因果，所以退到同一个常量，而不是写非空断言（`!`）——断言会在将来某次改动后静默变成谎言。
-    engineHint.textContent = problem ?? NO_ENGINE_PROBLEM;
+    engineHint.textContent = snapshot.profiles.length === 0
+      ? '添加服务商档案，连接你的翻译服务。'
+      : problem ?? NO_ENGINE_PROBLEM;
     return;
   }
   const selected = snapshot.profiles.find((profile) => profile.id === snapshot.engineId);
   if (selected !== undefined) {
-    engineHint.textContent = `当前在用档案「${selected.label}」。点这一行右侧的「编辑」展开；在弹窗的「翻译引擎」里按名字切换。`;
+    engineHint.textContent = `当前使用「${selected.label}」，可在扩展弹窗中切换。`;
     return;
   }
   // 命中档案的一支不可能走到这里（`engine !== null` ⇒ `engineId` 命中了某个档案）。
@@ -627,7 +618,7 @@ function renderEngineHint(ctx: SectionContext): void {
  *
  * 写之前**重新读一次**存储：`saveSettings` 是整份覆盖，Key 留空 = 保留**存储里当前**的那份
  * （不是页面打开时的快照）。真正的写回走 `ctx.save`，只交 `profiles` 这一个字段——
- * engineId 因此天然保持不动（选择档案是弹窗的职责，本页从不偷改它）。
+ * 保留当前选择。尚未选择时，启用本次保存的完整档案。
  */
 async function handleSaveProfile(ctx: SectionContext, id: string): Promise<void> {
   const editor = rowById(id)?.querySelector('.profile-editor');
@@ -690,7 +681,11 @@ async function handleSaveProfile(ctx: SectionContext, id: string): Promise<void>
     profiles = existing === undefined ? [...latest.profiles, nextProfile] : latest.profiles.map((p) => (p.id === id ? nextProfile : p));
   }
 
-  const saved = await ctx.save(engineStatus, '设置未能保存', { profiles });
+  const selected = latest.profiles.some(profile => profile.id === latest.engineId);
+  const candidate = resolveEngine({ profiles, engineId: savedId });
+  const activate = !selected && permission.state === 'granted' && candidate.engine !== null &&
+    !candidate.problem && (!candidate.engine.needsKey || !!candidate.config.apiKey?.trim());
+  const saved = await ctx.save(engineStatus, '设置未能保存', activate ? { profiles, engineId: savedId } : { profiles });
   if (!saved) return;
 
   // 保存成功 = 这次编辑会话结束：清掉这一行的暂存。
@@ -716,53 +711,10 @@ async function handleSaveProfile(ctx: SectionContext, id: string): Promise<void>
     return;
   }
   const where = `，并已授权访问 ${originPattern(values.baseUrl) ?? values.baseUrl}`;
-  setStatus(engineStatus, 'ok', `已保存档案「${values.label}」${where}。在弹窗的「翻译引擎」里选它即可使用。`);
-}
-
-/**
- * 真发一次极短请求并上报结果。今天只有档案走这条路。
- * 抽出来的理由不是"少写几行"：状态点的记录、超时、错误码展开这三件事必须两处一致，
- * 各写一份必然漂移。
- *
- * `healthKey` 为 `null` = **这次测试不落记录**（只有草稿行走这条：见 `recordHealth`）；
- * 其余调用方交的是 `profileHealthKey(id)`。
- */
-async function runConnectionTest(
-  ctx: SectionContext,
-  healthKey: string | null,
-  engine: Translator,
-  config: EngineConfig,
-  label: string,
-): Promise<void> {
-  setStatus(engineStatus, 'pending', `正在用${label}翻译一次「${TEST_TEXT}」…`);
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TEST_TIMEOUT_MS);
-  try {
-    const [translation] = await engine.translate(
-      {
-        texts: [TEST_TEXT],
-        from: 'auto',
-        to: ctx.settings()?.targetLang ?? DEFAULT_SETTINGS.targetLang,
-        signal: controller.signal,
-      },
-      config,
-    );
-    // 成功路径也过一遍脱敏：状态行与记录一样，都不该出现那把 Key（返回的"译文"由服务商决定）。
-    setStatus(engineStatus, 'ok', `连接成功：${TEST_TEXT} → ${redactSecret(translation ?? '', config.apiKey)}`);
-    await recordHealth(healthKey, { state: 'ok', detail: '' }, 'ok');
-  } catch (raw) {
-    // 错误码要显示出来（AUTH / RATE_LIMIT / NETWORK……）：它是用户判断"该改 Key 还是
-    // 该稍后重试"的唯一依据，只给一句自然语言会把这两件事混在一起。
-    const error = toEngineError(raw);
-    // 详情来自服务商正文时可能回显请求内容（含 Key）：**显示与持久化是两条路径，两条都要脱敏**，
-    // 所以在这一处把消息抹干净，下面两句共用它（`redactSecret` 见 `engine-health.ts`）。
-    const message = redactSecret(error.message, config.apiKey);
-    setStatus(engineStatus, 'err', `连接失败（${error.code}）：${message}`);
-    await recordHealth(healthKey, { state: 'bad', detail: `${error.code}：${message}` }, 'err');
-  } finally {
-    clearTimeout(timer);
-  }
+  const action = candidate.problem ?? (candidate.engine?.needsKey && !candidate.config.apiKey?.trim()
+    ? '请填写 API Key 后保存。'
+    : ctx.settings()?.engineId === savedId ? '当前正在使用此档案。' : '在弹窗的「翻译引擎」里选它即可使用。');
+  setStatus(engineStatus, 'ok', `已保存档案「${values.label}」${where}。${action}`);
 }
 
 /**
@@ -788,37 +740,22 @@ function healthDot(key: string): HTMLElement | null {
 }
 
 /**
- * 记下这次测试的结果，并**就地**更新那一行的点（不整表重绘：重绘会把用户正在编辑的表单丢掉）。
- * 记录写不进去时，把原因**追加**在刚才那句话后面——本次测试的结果是真的，不该被它改掉颜色。
+ * 把后台返回的测试结果**就地**写进内存里的 `health` 与那一行的点（不整表重绘，也不在
+ * 设置页重复写会话存储——健康记录由 service worker 负责落盘）。
  *
- * `key === null` = **这次测试不落记录**，只有草稿行走这条（调用方见 `handleTestProfile`）：
- * 草稿行刻意**没有状态点**（`buildProfileRow` 不给它画点），也**没有清理出口**——只有真档案
- * 被删除才会 `forgetEngineHealth`，而草稿永远删不掉。给它写一条记录就是留下一条谁也认领不了、
- * 也没人清理的幽灵键（实测改前：草稿点一次「测试连接」，会话存储里就多一条 `{"__new__":…}`）。
- * 连接结果本身照常写在状态行上，那才是用户当场要看的东西。
- *
- * 交进来的 `key` 是**记录键**（`profileHealthKey`），
- * 不再兼作 DOM 上的档案 id：行由 `rowForKey` 从键推出来（键 → 行只有一处判断）。
+ * `key === null` = **这次测试不落记录**，只有草稿行走这条（草稿行刻意没有状态点，也没有
+ * 清理出口）。`key` 是记录键（`profileHealthKey`），不是裸 id。
  */
-async function recordHealth(
-  key: string | null,
-  record: EngineHealth,
-  kind: StatusKind,
-): Promise<void> {
+function applyHealthResult(key: string | null, record: EngineHealth): void {
   if (key === null) return;
   health = { ...health, [key]: record };
   const dot = healthDot(key);
   if (dot !== null) applyDot(dot, record);
-  try {
-    await saveEngineHealth(key, record);
-  } catch (raw) {
-    setStatus(engineStatus, kind, `${engineStatus.textContent ?? ''}（测试结果没能记住：${describe(raw)}）`);
-  }
 }
 
 /**
- * 测试连接：**真的发一次翻译请求**，走的是生产引擎代码本身。测的是**这一行正在编辑的
- * 档案**（表单当前值，未保存也算），不是全局某份配置——多个档案时代"测一下"必须说得清测的是谁。
+ * 测试连接：把表单当前值交给 service worker 发一次翻译请求（设置页自己不直接发网络请求）。
+ * 测的是**这一行正在编辑的档案**（未保存也算），不是全局某份配置。
  */
 async function handleTestProfile(ctx: SectionContext, id: string): Promise<void> {
   const editor = rowById(id)?.querySelector('.profile-editor');
@@ -833,58 +770,85 @@ async function handleTestProfile(ctx: SectionContext, id: string): Promise<void>
     return;
   }
 
+  const isNew = id === NEW_DRAFT_ID;
+  const storedProfile = ctx.settings()?.profiles.find((profile) => profile.id === id);
+  // 「测试连接」测的是正在编辑的那一份，类型跟着存储里那一份走（同一条"不替用户改偏好"的规矩）。
+  const kind = storedProfile?.kind ?? OPENAI_COMPAT_ENGINE_ID;
+  // 先在本地收口：未知类型 / 缺少当前模型 → 零请求、不发消息（与翻译路径同一口径）。
+  const engine = getEngine(kind);
+  if (engine === null) {
+    setStatus(engineStatus, 'err', UNKNOWN_KIND_PROBLEM);
+    return;
+  }
+  if (engine.needsModel && values.activeModel.trim().length === 0) {
+    setStatus(engineStatus, 'err', NO_MODEL_PROBLEM);
+    return;
+  }
+
+  // 在用户点击手势上下文内先申请该档案的宿主权限。
   const permission = await ensureHostPermission(values.baseUrl);
   if (permission.state === 'denied') {
     setStatus(engineStatus, 'err', deniedHint(permission));
     return;
   }
 
-  const storedProfile = ctx.settings()?.profiles.find((profile) => profile.id === id);
-  // Key 输入框留空时测的是**存储里已存的**那份（和"保存"同一语义）；新草稿没存过就是空，
-  // 引擎会给出可行动的 AUTH 提示。
-  const apiKey = values.apiKey.trim().length > 0 ? values.apiKey : storedProfile?.apiKey ?? '';
-  const { engine, config, problem } = resolveEngine({
-    engineId: id,
-    profiles: [
-      {
-        id,
-        label: values.label,
-        // 「测试连接」测的是正在编辑的那一份，类型跟着存储里那一份走（同一条"不替用户改偏好"
-        // 的规矩：编辑面板没有类型栏，就不该顺手把它改掉）。
-        kind: storedProfile?.kind ?? OPENAI_COMPAT_ENGINE_ID,
+  setStatus(engineStatus, 'pending', `正在用档案「${values.label}」翻译一次「${TEST_TEXT}」…`);
+
+  const targetLang = ctx.settings()?.targetLang ?? DEFAULT_SETTINGS.targetLang;
+  const hasFormKey = values.apiKey.trim().length > 0;
+  const payload: TestConnectionMessage['payload'] = isNew
+    ? {
+        kind,
         baseUrl: values.baseUrl,
-        models: values.models,
-        activeModel: values.activeModel,
-        apiKey,
-      },
-    ],
-  });
-  // 没有当前模型：把规格 §3.3 那句话**就地**显示出来（与翻译路径同一条口径）。这一支改的是
-  // **文案与粒度**：用户看到的是"还没有模型，点「添加模型」"，而不是引擎那句通用 AUTH。
-  // ⚠ **零请求不是这道闸保证的**：`src/engines/openai-compat.ts` 里的 `if (!model) throw` 按构造
-  // 就挡在 `fetch` 之前。实测（删掉这一支）：用例里 `fetchSpy` 仍然 0 次调用，红的只有文案断言
-  // `expected '连接失败（AUTH）：尚未填写模型名，请在设置中配置' to contain '还没有模型'`——
-  // 所以那条用例的杀手是 `toContain('还没有模型')`，别把它读成"少发一次请求的守卫"。
-  if (problem !== undefined) {
-    setStatus(engineStatus, 'err', problem);
+        model: values.activeModel,
+        apiKey: values.apiKey,
+        targetLang,
+      }
+    : {
+        profileId: id,
+        kind,
+        baseUrl: values.baseUrl,
+        model: values.activeModel,
+        ...(hasFormKey ? { apiKey: values.apiKey } : {}),
+        targetLang,
+      };
+
+  let response: TestConnectionResponse | undefined;
+  try {
+    response = (await chrome.runtime.sendMessage({
+      type: MSG.TEST_CONNECTION,
+      payload,
+    })) as TestConnectionResponse | undefined;
+  } catch (raw) {
+    // 没有接收方（SW 刚被回收 / 扩展刚更新过）与"后台内部报错"在这里是同一种形状，如实说。
+    setStatus(engineStatus, 'err', `测试连接失败：${describe(raw)}`);
     return;
   }
-  // 到这里 `engine` 一定非 null（`engineId` 就是上面这个档案的 id，`resolveEngine` 的第 1 条
-  // 规则必然命中）——类型系统看不出这层因果，所以显式收一句，不写非空断言 `!`。
-  if (engine === null) {
-    setStatus(engineStatus, 'err', NO_ENGINE_PROBLEM);
+  if (response === undefined || response === null) {
+    setStatus(engineStatus, 'err', '测试连接失败：后台没有响应。');
     return;
   }
 
-  // 草稿行不落记录（`__new__` 既没有点可更新、也没有清理出口）：把 `null` 交给同一条路。
-  // 其余情况交的是**档案键**（不是裸 id）——键空间的分法只有 `engine-health.ts` 一处。
-  await runConnectionTest(
-    ctx,
-    id === NEW_DRAFT_ID ? null : profileHealthKey(id),
-    engine,
-    config,
-    `档案「${values.label}」`,
+  const healthKey = isNew ? null : profileHealthKey(id);
+  const saveNote =
+    response.healthSaveError === undefined
+      ? ''
+      : `（测试结果没能记住：${response.healthSaveError}）`;
+  if (response.ok) {
+    setStatus(
+      engineStatus,
+      'ok',
+      `连接成功：${TEST_TEXT} → ${response.translation}（${response.latencyMs}ms）${saveNote}`,
+    );
+    applyHealthResult(healthKey, { state: 'ok', detail: '' });
+    return;
+  }
+  setStatus(
+    engineStatus,
+    'err',
+    `连接失败（${response.code}）：${response.message}${saveNote}`,
   );
+  applyHealthResult(healthKey, { state: 'bad', detail: `${response.code}：${response.message}` });
 }
 
 /**
@@ -1329,6 +1293,13 @@ export const engineSection: Section = {
       }
     });
 
+    const guide = document.getElementById('engine-guide')!;
+    const help = document.getElementById('engine-help')!;
+    guide.addEventListener('click', () => {
+      help.hidden = !help.hidden;
+      guide.setAttribute('aria-expanded', String(!help.hidden));
+    });
+
     addProfileButton.addEventListener('click', () => {
       if (ctx.settings() === null) {
         setStatus(engineStatus, 'err', NOT_LOADED);
@@ -1339,6 +1310,7 @@ export const engineSection: Section = {
       expandedId = NEW_DRAFT_ID;
       insertDraftRow(ctx);
       applyExpansion(ctx);
+      rowById(NEW_DRAFT_ID)?.querySelector<HTMLInputElement>('.profile-label')?.focus();
     });
   },
 

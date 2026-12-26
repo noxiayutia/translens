@@ -2,187 +2,197 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <link rel="icon" type="image/png" href="../icons/32.png" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="stylesheet" href="./options.css" />
     <title>TransLens · 设置</title>
   </head>
   <body>
     <div class="wrap">
-      <!-- 左导航：原生锚点（键盘可达，不自造 widget）。活动项的高亮由 CSS 的
-           `:target` + `:has()` 给，跟着最近点过的那一项走。 -->
+      <svg class="symbols" aria-hidden="true"><defs>
+        <path id="i-engine" d="M7 3v3m5-3v3m5-3v3M7 18v3m5-3v3m5-3v3M3 7h3m-3 5h3m-3 5h3m12-10h3m-3 5h3m-3 5h3M8 5h8a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3Zm1 4h6v6H9Z"/>
+        <path id="i-language" d="M2 5h13M8.5 2v3M12 5Q10 14 3 17M5 9q1 3 6 6m1 6 4.5-12L21 21m-7.5-4h6"/>
+        <path id="i-shortcuts" d="M14 2 3 14h8l-1 8 11-12h-8Z"/>
+        <path id="i-glossary" d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5Q17 3 12 6v14"/>
+        <path id="i-site-rules" d="M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0ZM2.5 12h19M12 2.5q-8 9.5 0 19 8-9.5 0-19Z"/>
+        <path id="i-prompt" d="M4 4h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-9l-6 4v-4H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1ZM7 9h10M7 13h6"/>
+        <path id="i-advanced" d="M3 6h4m4 0h10M3 12h11m4 0h3M3 18h5m4 0h9M11 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm7 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm-6 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z"/>
+        <path id="i-cache" d="M20 6a8 3.5 0 1 1-16 0 8 3.5 0 1 1 16 0Zm-16 0v12a8 3.5 0 0 0 16 0V6M4 12a8 3.5 0 0 0 16 0"/>
+        <path id="i-privacy" d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5Zm-4 10 3 3 5-6"/>
+        <path id="i-search" d="M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l5 5"/>
+        <path id="i-info" d="M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0ZM12 11v5m0-9v.3"/>
+        <path id="i-keyboard" d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM6 9h.1m4 0h.1m4 0h.1m4 0h.1M6 12h.1m4 0h.1m4 0h.1m4 0h.1M9 15h6"/>
+      </defs></svg>
       <nav class="nav" aria-label="设置导航">
-        <p class="brand"><span class="glyph" aria-hidden="true">T</span>TransLens</p>
+        <picture class="brand">
+          <source media="(prefers-color-scheme: dark)" srcset="../icons/foldwing-dark.svg" />
+          <img src="../icons/foldwing.svg" alt="TransLens" />
+        </picture>
 
         <div class="nav-grp" data-nav-group>
           <p class="grp">翻译</p>
-          <a class="nav-link" href="#sec-engine" data-nav="engine"><span class="i" aria-hidden="true">⚙</span>翻译引擎</a>
-          <a class="nav-link" href="#sec-language" data-nav="language"><span class="i" aria-hidden="true">文</span>语言与显示</a>
-          <a class="nav-link" href="#sec-shortcuts" data-nav="shortcuts"><span class="i" aria-hidden="true">⌥</span>快捷翻译</a>
+          <a class="nav-link" href="#sec-engine" data-nav="engine"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-engine"/></svg>翻译引擎</a>
+          <a class="nav-link" href="#sec-language" data-nav="language"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-language"/></svg>语言与显示</a>
+          <a class="nav-link" href="#sec-shortcuts" data-nav="shortcuts"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-shortcuts"/></svg>快捷翻译</a>
         </div>
 
         <div class="nav-grp" data-nav-group>
           <p class="grp">内容控制</p>
-          <a class="nav-link" href="#sec-glossary" data-nav="glossary"><span class="i" aria-hidden="true">Aa</span>术语表</a>
-          <a class="nav-link" href="#sec-site-rules" data-nav="site-rules"><span class="i" aria-hidden="true">@</span>站点规则</a>
-          <a class="nav-link" href="#sec-prompt" data-nav="prompt"><span class="i" aria-hidden="true">✎</span>提示词</a>
+          <a class="nav-link" href="#sec-glossary" data-nav="glossary"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-glossary"/></svg>术语表</a>
+          <a class="nav-link" href="#sec-site-rules" data-nav="site-rules"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-site-rules"/></svg>站点规则</a>
+          <a class="nav-link" href="#sec-prompt" data-nav="prompt"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-prompt"/></svg>提示词</a>
+          <a class="nav-link" href="#sec-advanced" data-nav="advanced"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-advanced"/></svg>高级</a>
         </div>
 
         <div class="nav-grp" data-nav-group>
           <p class="grp">数据</p>
-          <a class="nav-link" href="#sec-cache" data-nav="cache"><span class="i" aria-hidden="true">⛁</span>缓存与请求</a>
-          <a class="nav-link" href="#sec-privacy" data-nav="privacy"><span class="i" aria-hidden="true">🛈</span>隐私</a>
+          <a class="nav-link" href="#sec-cache" data-nav="cache"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-cache"/></svg>缓存与请求</a>
+          <a class="nav-link" href="#sec-privacy" data-nav="privacy"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-privacy"/></svg>隐私</a>
         </div>
 
-        <p class="foot">v0.1.0 · 设置改动即时保存<br />无需点「保存」</p>
+        <div class="foot"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-keyboard"/></svg>整页翻译 <kbd>Alt</kbd><kbd>W</kbd></div>
+        <small class="version">TransLens &nbsp; v0.1.0</small>
       </nav>
 
       <main class="main">
-        <h1 class="sr-only">TransLens 设置</h1>
-
-        <!-- 搜索：只过滤区块与字段标签（规格 §4.2 的轻量版）。占位符刻意写「搜索设置」，
-              不写「搜索所有设置」——不承诺"搜不到的一切"。 -->
-        <div class="search">
-          <span class="mag" aria-hidden="true">⌕</span>
-          <input id="search" type="search" placeholder="搜索设置" autocomplete="off" aria-label="搜索设置" />
-        </div>
+        <header class="toolbar">
+          <h1>设置</h1>
+          <div class="search">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"/></svg>
+            <input id="search" type="search" placeholder="搜索设置" autocomplete="off" aria-label="搜索设置" aria-keyshortcuts="/" />
+            <kbd aria-hidden="true">/</kbd>
+          </div>
+        </header>
         <p id="search-empty" class="search-empty" hidden>没找到匹配的设置。</p>
 
         <!-- 翻译引擎 -->
         <section class="sec" id="sec-engine" data-section="engine" aria-labelledby="sec-engine-title">
-          <div class="sec-head">
-            <h2 id="sec-engine-title">翻译引擎</h2>
-            <div class="act"><button id="add-profile" class="ghost tiny" type="button">+ 新增档案</button></div>
+          <div class="banner">
+            <h2 id="sec-engine-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-engine"/></svg>翻译引擎</h2>
+            <p id="engine-hint" class="sec-desc"></p>
+            <div class="banner-actions">
+              <button id="add-profile" class="primary" type="button">＋ 新增档案</button>
+              <button id="engine-guide" type="button" aria-expanded="false" aria-controls="engine-help">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-info"/></svg>配置指南
+              </button>
+            </div>
           </div>
-          <p id="engine-hint" class="sec-desc"></p>
-          <!-- 档案列表由 sections/engine.ts 渲染：一行一张卡片，点行展开编辑。
-               展开编辑框里 API Key 永远从空开始（留空保存 = 保留原 Key）——
-               密钥不回填、不渲染进 DOM。 -->
+          <div id="engine-help" class="hint" hidden>
+            <p>新增档案后，选择 OpenAI、DeepSeek、Ollama 等模板，或填写兼容 OpenAI 的接口地址。请填入服务商提供的 API Key。编辑已有档案时，留空会保留原密钥。</p>
+            <p>点击「获取可用模型」并勾选，或手动添加模型。选好当前模型后，测试连接并保存。浏览器可能会请求接口访问权限。</p>
+            <p>在扩展弹窗中切换档案和模型。状态点表示本次浏览器会话中最近的连接测试结果，绿色为成功，红色为失败，灰色为尚未测试。</p>
+          </div>
           <div id="profiles"></div>
-          <details>
-            <summary>状态点的语义（三态，不粉饰）</summary>
-            <p>
-              <strong>绿</strong> = 最近一次「测试连接」通过；<strong>灰</strong> = 从没测过
-              （不代表可用，也不代表不可用）；<strong>红</strong> = 最近一次测试失败，悬停显示失败原因。
-              填了 API Key <strong>不等于</strong>能用，所以这里不按"填没填"点灯。
-            </p>
-            <p>
-              记录保存在 <code>chrome.storage.session</code> 里（只有引擎名与成败原因，不含 Key），
-              浏览器关闭就没了——重启后所有点回到灰，重新测一次即可。
-            </p>
-          </details>
-          <p class="hint">
-            一个档案 = 一份接口地址 + 一份模型清单 + API Key（走 OpenAI 兼容协议，可接 OpenAI、DeepSeek、
-            硅基流动、Ollama 等）。点某一行右侧的「编辑」展开：在那里把模型加进清单（手填，或点
-            「⟳ 获取可用模型」从接口拉一份回来勾选），并把其中一个设为「当前」。配好几个档案后，在
-            <strong>弹窗</strong>的「翻译引擎」下拉里按名字直接切换；某个档案有 2 个以上模型时，
-            弹窗里会多出一个模型下拉。每个档案的访问授权在点该档案的「保存」时按它自己的地址申请
-            （Chrome 要求用户手势）。
-          </p>
           <p id="engine-status" class="status" role="status" aria-live="polite"></p>
         </section>
 
         <!-- 语言与显示 -->
         <section class="sec" id="sec-language" data-section="language" aria-labelledby="sec-language-title">
-          <div class="sec-head"><h2 id="sec-language-title">语言与显示</h2></div>
-          <div class="group">
-            <div class="field">
-              <label class="lab" for="target-lang">目标语言<small>译文使用的语言</small></label>
-              <select id="target-lang"></select>
+          <div class="sec-head"><h2 id="sec-language-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-language"/></svg>语言与显示</h2></div>
+          <div class="language-layout">
+            <div class="group">
+              <div class="field">
+                <label class="lab" for="source-lang">源语言</label>
+                <select id="source-lang"></select>
+              </div>
+              <div class="field">
+                <label class="lab" for="target-lang">目标语言</label>
+                <select id="target-lang"></select>
+              </div>
+              <div class="field">
+                <label class="lab" for="display-mode">显示模式</label>
+                <select id="display-mode"></select>
+              </div>
             </div>
-            <div class="field">
-              <label class="lab" for="source-lang">源语言<small>「自动检测」按页面文字判断</small></label>
-              <select id="source-lang"></select>
-            </div>
-            <div class="field">
-              <label class="lab" for="display-mode">显示模式<small>仅译文会隐藏原文</small></label>
-              <select id="display-mode"></select>
+            <div class="preview">
+              <div class="preview-bar">效果预览</div>
+              <div class="sample" aria-live="polite">
+                <p id="sample-source" hidden></p>
+                <p id="sample-target"></p>
+              </div>
             </div>
           </div>
-          <p id="target-hint" class="hint">
-            「仅译文」只显示译文（原文被隐藏，按 Alt+T 可还原）；「双语对照」在每段原文下方插入译文。
-            仅译文模式下译文里的链接：一段里只有一个链接、且它的文字占该段六成以上时（例如整行标题、作者署名行），
-            链接<strong>仍可点击</strong>；一段里有多个链接、或链接文字不足六成时（正文段落常见），
-            链接<strong>仍可能失去下划线与可点击</strong>；链接地址不合规时也会降级为纯文本。
-            要读原文请按 Alt+T 还原，或在弹窗里切「双语对照」后重新翻译。
-            改动即时保存；已经翻译过的页面要重新翻译才会换过来。
-          </p>
+          <details id="target-hint">
+            <summary>显示模式与链接说明</summary>
+            <p>
+              「双语对照」在每段原文下方显示译文。「仅译文」会隐藏原文，按 Alt+W 可还原。更改后请重新翻译已打开的页面。
+            </p>
+            <p>
+              仅译文模式下，如果段落中只有一个链接，且链接文字占整段六成以上，链接仍可点击。
+              其他情况下，链接仍可能失去下划线与可点击性。地址不合规的链接会降级为纯文本。
+            </p>
+          </details>
           <p id="language-status" class="status" role="status" aria-live="polite"></p>
         </section>
 
         <!-- 快捷翻译 -->
         <section class="sec" id="sec-shortcuts" data-section="shortcuts" aria-labelledby="sec-shortcuts-title">
-          <div class="sec-head"><h2 id="sec-shortcuts-title">快捷翻译</h2></div>
+          <div class="sec-head"><h2 id="sec-shortcuts-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-shortcuts"/></svg>快捷翻译</h2></div>
           <div class="group">
             <div class="grow2">
               <label class="lab" for="hover-translate">悬停翻译
-                <span>按住 Shift 指向段落，约 180ms 后浮层显示译文；按住 Alt 时暂停</span>
+                <span>按住 <kbd>Shift</kbd> 并悬停在段落上，按 <kbd>Alt</kbd> 暂停</span>
               </label>
               <input id="hover-translate" class="switch" type="checkbox" />
             </div>
             <div class="grow2">
               <label class="lab" for="selection-translate">划词翻译
-                <span>选中 1~2000 字符后在选区下方弹一颗小圆点，停上去或点一下才翻，译文可复制</span>
+                <span>选中 1–2000 个字符，点击或悬停在选区下方的圆点上查看译文</span>
               </label>
               <input id="selection-translate" class="switch" type="checkbox" />
             </div>
             <div class="grow2">
               <div class="lab">快捷键与右键菜单
-                <span>Alt+T 翻译整页 · Alt+Shift+点击 诊断这块为什么没翻</span>
+                <span>按 <kbd>Alt</kbd> + <kbd>W</kbd> 翻译整页，按住 Alt + Shift 并点击段落查看未翻译原因</span>
               </div>
               <button id="open-shortcuts" class="ghost tiny" type="button">去浏览器设置</button>
             </div>
           </div>
           <p class="hint">
-            快捷键由浏览器管理，扩展改不了它——「去浏览器设置」打开的是 Chrome 自己的快捷键页。
-            两个开关改动即时保存；已经打开的页面会当场重挂监听器，页面没回应时重新加载一次即可。
+            如果已打开的页面没有响应，请刷新后重试。
           </p>
           <p id="shortcuts-status" class="status" role="status" aria-live="polite"></p>
         </section>
 
         <!-- 术语表 -->
         <section class="sec" id="sec-glossary" data-section="glossary" aria-labelledby="sec-glossary-title">
-          <div class="sec-head"><h2 id="sec-glossary-title">术语表</h2></div>
-          <p class="sec-desc">强制按你指定的译法翻译，优先于自动判断。一行一条：左边原文、右边译文；改完即生效。</p>
+          <div class="sec-head"><h2 id="sec-glossary-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-glossary"/></svg>术语表</h2></div>
+          <p class="sec-desc">为专有名词指定固定译法，翻译时优先使用。</p>
           <div id="glossary-list"></div>
           <button id="add-term" class="add" type="button">+ 添加术语</button>
-          <p class="hint">只填一半的行不会保存——一行里原文与译文都填上，它才会写进存储。</p>
+          <p class="hint">每行填写一组原文和译文，两项填齐后自动保存。</p>
           <p id="glossary-status" class="status" role="status" aria-live="polite"></p>
         </section>
 
         <!-- 站点规则 -->
         <section class="sec" id="sec-site-rules" data-section="site-rules" aria-labelledby="sec-site-rules-title">
           <div class="sec-head">
-            <h2 id="sec-site-rules-title">站点规则</h2>
+            <h2 id="sec-site-rules-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-site-rules"/></svg>站点规则</h2>
             <div class="act"><button id="add-rule" class="ghost tiny" type="button">+ 添加规则</button></div>
           </div>
-          <p class="sec-desc">按域名决定整页翻不翻，自上而下匹配，<strong>第一条命中即生效</strong>。</p>
+          <p class="sec-desc">按域名设置翻译方式和范围。规则从上到下匹配，<strong>仅首条匹配的规则生效</strong>。</p>
           <div id="site-rules-list"></div>
           <p class="hint">
-            规则只认两种写法：<code>example.com</code>（精确，不含子域）与 <code>*.example.com</code>
-            （含裸域与任意层子域）。填整条网址也行——失焦时会规范化成域名；带端口、带路径、光杆
-            <code>*</code> 这类写法会被当场拒绝并说明原因，不会静默失效。
+            <code>example.com</code> 只匹配该域名，<code>*.example.com</code> 同时匹配该域名和所有子域名。粘贴完整网址可自动提取域名。
           </p>
           <details>
-            <summary>这个区块的边界（如实说明）</summary>
-            <p>
-              只提供「永不翻译」这一个动作：本扩展还没有自动翻译，「总是翻译」今天不产生任何可观察行为，
-              所以不给它入口，等自动翻译落地再补。
-            </p>
-            <p>
-              <strong>划词与悬停翻译不受约束</strong>——那是你主动发起的单段翻译，与"这个站整页不该翻"是两件事。
-            </p>
-            <p>
-              还有一处缝：规则的闸只装在<strong>整页翻译的入口</strong>上，所以<strong>已经翻译过的页面</strong>
-              再加规则时，已经翻好的内容与之后新出现的内容都不会被撤掉——要立刻生效请先按 Alt+T 还原再重新翻译。
-            </p>
+            <summary>规则的作用范围与优先级</summary>
+            <p>「永不翻译」阻止自动翻译和手动整页翻译。「总是翻译」在打开页面时自动翻译，沿用高级设置中的延迟秒数，设为 0 时立即翻译。</p>
+            <p>「仅翻正文」与「翻译整页」只控制翻译范围。弹窗中的「本页范围」优先级更高，刷新后恢复。</p>
+            <p>划词与悬停翻译不受约束。已经翻译过的页面需按 Alt+W 还原后重新翻译。</p>
           </details>
           <p id="site-rules-status" class="status" role="status" aria-live="polite"></p>
         </section>
 
         <!-- 自定义提示词 -->
         <section class="sec" id="sec-prompt" data-section="prompt" aria-labelledby="sec-prompt-title">
-          <div class="sec-head"><h2 id="sec-prompt-title">自定义提示词</h2></div>
+          <div class="sec-head"><h2 id="sec-prompt-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-prompt"/></svg>自定义提示词</h2></div>
           <p class="sec-desc">追加到系统提示，用来固定语气与文体。<strong>留空即使用内置提示词。</strong></p>
           <div class="group">
+            <div class="field">
+              <label class="lab" for="prompt-preset">翻译风格<small>内置预设与下方自定义提示词可同时生效</small></label>
+              <select id="prompt-preset"></select>
+            </div>
             <div class="field">
               <label class="lab" for="system-prompt">系统提示词<small>只会追加在内置提示之后，不会覆盖它</small></label>
             </div>
@@ -190,15 +200,57 @@
               <textarea id="system-prompt" rows="4" placeholder="例如：IT 术语保留英文原文，不强行翻译；数字与单位不改动。"></textarea>
             </div>
           </div>
-          <p class="hint">改动在失焦时保存；下一次翻译生效（提示词是缓存键的一部分，改过之后同样的段落会重新翻译一次）。</p>
+          <p class="hint">离开输入框时自动保存。下次翻译将使用新提示词，之前的缓存不会复用。</p>
           <p id="prompt-status" class="status" role="status" aria-live="polite"></p>
+        </section>
+
+        <!-- 高级 -->
+        <section class="sec" id="sec-advanced" data-section="advanced" aria-labelledby="sec-advanced-title">
+          <div class="sec-head"><h2 id="sec-advanced-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-advanced"/></svg>高级</h2></div>
+          <p class="sec-desc">设置网页翻译范围、行内代码处理方式和自动翻译延迟。</p>
+          <div class="group">
+            <div class="grow2">
+              <label class="lab" for="main-content-only">只翻正文
+                <span>优先识别文章主体。无法确定正文范围时，回退到整页翻译</span>
+              </label>
+              <input id="main-content-only" class="switch" type="checkbox" />
+            </div>
+            <div class="grow2">
+              <label class="lab" for="skip-page-chrome">跳过导航与页脚
+                <span>整页模式下跳过导航栏、页脚、侧边栏与顶层横幅，保留正文内标题区</span>
+              </label>
+              <input id="skip-page-chrome" class="switch" type="checkbox" />
+            </div>
+            <div class="grow2">
+              <label class="lab" for="inline-token-enabled">行内代码占位符
+                <span>翻译前用占位符替代行内代码，随后在译文中还原代码和样式</span>
+              </label>
+              <input id="inline-token-enabled" class="switch" type="checkbox" />
+            </div>
+          </div>
+          <div class="group">
+            <div class="field">
+              <label class="lab" for="auto-translate-delay">自动翻译
+                <small>页面加载后等待的秒数，设为 0 时仅自动翻译标记为「总是翻译」的页面</small>
+              </label>
+              <input id="auto-translate-delay" type="number" min="0" max="60" step="1" />
+            </div>
+          </div>
+          <details>
+            <summary>自动翻译与正文识别说明</summary>
+            <p>自动翻译只在打开页面时触发。请先配置引擎并选择模型。设为「永不翻译」的站点始终跳过。</p>
+            <p>正文识别会参考文本密度、链接、标点、语义标签和页面结构。可在弹窗中临时切换当前页面的翻译范围。</p>
+            <p>关闭行内代码占位符后，代码会留在原来的位置，可能影响译文语序。更改设置后请重新翻译页面。</p>
+          </details>
+          <p id="advanced-status" class="status" role="status" aria-live="polite"></p>
         </section>
 
         <!-- 缓存与请求 -->
         <section class="sec" id="sec-cache" data-section="cache" aria-labelledby="sec-cache-title">
-          <div class="sec-head"><h2 id="sec-cache-title">缓存与请求</h2></div>
+          <div class="sec-head"><h2 id="sec-cache-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-cache"/></svg>缓存与请求</h2></div>
           <div class="stat">
             <div><b id="stat-cached">—</b>已缓存段落</div>
+            <div><b id="stat-bytes">—</b>本地占用（含设置）</div>
             <div><b id="stat-max">—</b>缓存上限</div>
             <div><b id="stat-concurrency">—</b>并发请求</div>
           </div>
@@ -207,14 +259,22 @@
               <label class="lab" for="cache-max-entries">缓存上限<small>条，超出后按最久未用淘汰</small></label>
               <input id="cache-max-entries" type="number" min="100" max="50000" step="100" />
             </div>
+            <div class="field">
+              <label class="lab" for="cache-ttl-days">保留天数<small>按「最后使用时间」算；「永久」= 只受上限约束</small></label>
+              <select id="cache-ttl-days">
+                <option value="7">7 天</option>
+                <option value="30">30 天</option>
+                <option value="90">90 天</option>
+                <option value="0">永久</option>
+              </select>
+            </div>
             <div class="grow2">
-              <div class="lab">清除翻译缓存<span>同时清掉会话层与持久层，之后所有页面都要重翻一次</span></div>
+              <div class="lab">清除翻译缓存<span>同时清掉会话层与持久层；<strong>清除后重新翻译会消耗额度</strong></span></div>
               <button id="clear-cache" class="ghost tiny" type="button">清除</button>
             </div>
           </div>
           <p class="hint">
-            缓存里存的是原文与译文，不含 API Key。「清除」会<strong>同时清掉会话层与持久层</strong>两层缓存，
-            清完后所有页面都要重新翻译一次（报出的条数是两层合计）。
+            缓存包含原文和译文，不包含 API Key。清除后无法恢复。
           </p>
           <details id="cache-advanced">
             <summary>高级：批量与并发</summary>
@@ -232,15 +292,15 @@
                 <input id="max-segments-per-batch" type="number" min="1" max="50" step="1" />
               </div>
             </div>
-            <p>这三项默认不用动。放在折叠里而不是删掉，是因为设置里已经有这些字段，藏起来比砍掉便宜。</p>
+            <p>如遇接口限流，可降低并发请求数。</p>
           </details>
           <p id="cache-status" class="status" role="status" aria-live="polite"></p>
         </section>
 
         <!-- 隐私 -->
         <section class="sec" id="sec-privacy" data-section="privacy" aria-labelledby="sec-privacy-title">
-          <div class="sec-head"><h2 id="sec-privacy-title">隐私</h2></div>
-          <p class="sec-desc">逐条写清边界：本地存储、零网络请求、只采集可见文本、授权按需申请。</p>
+          <div class="sec-head"><h2 id="sec-privacy-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-privacy"/></svg>隐私</h2></div>
+          <p class="sec-desc">了解本地存储、可见文本的处理方式、网页访问权限和网络请求范围。</p>
           <ul class="privacy">
             <li>
               <strong>API Key 只存在本机</strong>（<code>chrome.storage.local</code>）：
@@ -257,13 +317,19 @@
               <code>contenteditable</code> 可编辑区域（你正在写、还没保存的草稿）一律不采集。
             </li>
             <li>
-              每个档案接口地址的访问权限<strong>只在你点该档案的「保存」时</strong>按需申请，
-              授权范围限定为那个地址的域名；扩展本身不声明任何默认主机权限，安装与更新都不会
-              请求站点访问权。
+              <strong>本扩展需要读取你打开的每一个网页的内容</strong>：整页 / 划词 / 悬停翻译要在任意页面上工作，
+              所以内容脚本在 http/https 页面<strong>静态注入</strong>。安装时 Chrome 会就此提示一次访问范围
+              （「读取和更改…的数据」），那句话是准确的。<code>host_permissions</code> 仍是显式空数组
+              <code>[]</code>：扩展不额外申请任何接口级的默认主机权限。
+            </li>
+            <li>
+              你配置的接口地址（含本机 Ollama）本来就落在上面的范围内，点「保存」时<strong>不需要</strong>
+              再点一次授权；若某个环境仍弹出提示，选「允许」即可。真被浏览器拦下时，翻译会明确说
+              「未授权访问该接口地址」，不会把拦截伪装成断网。
             </li>
           </ul>
           <details>
-            <summary>密钥隔离做到哪一步（如实说明）</summary>
+            <summary>了解密钥隔离方式</summary>
             <p>
               这是"字段隔离 + isolated world"，<strong>不是内存级隔离</strong>——读取设置的瞬间，
               密钥仍会随整份设置经过扩展自己的 isolated world 堆。彻底的结构性隔离要把密钥拆成

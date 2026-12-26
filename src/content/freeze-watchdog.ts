@@ -31,7 +31,7 @@ const GAP_MS = 120_000;
 
 export interface FreezeWatchdog {
   /** 登记一个在飞批次，返回用于注销的票据号；发现冻结时它的 `onFrozen` 会被调用。 */
-  add(onFrozen: () => void): number;
+  add(onFrozen: () => void, signal?: AbortSignal): number;
   remove(ticket: number): void;
   /** 只给测试用：手动跑一次心跳（真机上由定时器驱动）。 */
   tick(): void;
@@ -42,6 +42,7 @@ export interface FreezeWatchdog {
  */
 export function createFreezeWatchdog(now: () => number = () => Date.now()): FreezeWatchdog {
   const live = new Map<number, () => void>();
+  const detach = new Map<number, () => void>();
   let nextTicket = 0;
   let timer: ReturnType<typeof setInterval> | null = null;
   let lastTickAt = now();
@@ -57,10 +58,18 @@ export function createFreezeWatchdog(now: () => number = () => Date.now()): Free
   };
 
   return {
-    add(onFrozen: () => void): number {
+    add(onFrozen: () => void, signal?: AbortSignal): number {
       const ticket = nextTicket;
       nextTicket += 1;
-      live.set(ticket, onFrozen);
+      if (signal?.aborted) return ticket;
+      if (signal) {
+        const abort = (): void => this.remove(ticket);
+        signal.addEventListener('abort', abort, { once: true });
+        detach.set(ticket, () => signal.removeEventListener('abort', abort));
+      }
+      live.set(ticket, () => {
+        if (!signal?.aborted) onFrozen();
+      });
       // 新一批开始就把心跳基准重置成"现在"：上一批收尾与这一批开始之间的正常空闲
       // 不该被算成冻结。
       lastTickAt = now();
@@ -68,6 +77,8 @@ export function createFreezeWatchdog(now: () => number = () => Date.now()): Free
       return ticket;
     },
     remove(ticket: number): void {
+      detach.get(ticket)?.();
+      detach.delete(ticket);
       live.delete(ticket);
       if (live.size === 0 && timer !== null) {
         clearInterval(timer);

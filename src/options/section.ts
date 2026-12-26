@@ -22,6 +22,7 @@ export type SectionId =
   | 'glossary'
   | 'site-rules'
   | 'prompt'
+  | 'advanced'
   | 'cache'
   | 'privacy';
 

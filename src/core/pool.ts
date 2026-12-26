@@ -20,7 +20,7 @@ export type PoolLimit = number | DynamicLimit;
  * 数字形态同样要求「不小于 1 的有限数」：NaN 会算出 0 个 worker，
  * 静默返回一个全是 undefined 的数组，所以入口直接报错。
  */
-export async function runPool<T>(tasks: Array<() => Promise<T>>, limit: PoolLimit): Promise<T[]> {
+export async function runPool<T>(tasks: Array<() => Promise<T>>, limit: PoolLimit, signal?: AbortSignal): Promise<T[]> {
   const dynamic = typeof limit === 'object';
   const ceiling = dynamic ? limit.max : limit;
   if (!Number.isFinite(ceiling) || ceiling < 1) {
@@ -46,7 +46,7 @@ export async function runPool<T>(tasks: Array<() => Promise<T>>, limit: PoolLimi
     for (;;) {
       // 等到有空位再认领任务：先认领再等会把"已经排队的任务"也算进并发。
       for (;;) {
-        if (cursor >= tasks.length) return;
+        if (signal?.aborted || cursor >= tasks.length) return;
         if (active < slots()) break;
         await new Promise<void>((resolve) => waiters.push(resolve));
       }
@@ -67,5 +67,5 @@ export async function runPool<T>(tasks: Array<() => Promise<T>>, limit: PoolLimi
   };
 
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
-  return results;
+  return signal?.aborted ? results.slice(0, cursor) : results;
 }

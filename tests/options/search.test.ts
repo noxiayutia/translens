@@ -74,7 +74,7 @@ describe('搜索：过滤的是区块，不是 DOM 结构', () => {
     expect(document.querySelector<HTMLElement>('[data-nav="engine"]')?.hidden).toBe(false);
     expect(pick<HTMLElement>('search-empty').hidden).toBe(true);
     // 结构不动：区块元素还在，只是 hidden。
-    expect(document.querySelectorAll('[data-section]')).toHaveLength(8);
+    expect(document.querySelectorAll('[data-section]')).toHaveLength(9);
   });
 
   it('命中「词库」「专有名词」只留下术语表（与「密钥」成对，防两处漂移）', async () => {
@@ -180,7 +180,7 @@ describe('搜索：过滤的是区块，不是 DOM 结构', () => {
     search('密钥');
     search('');
 
-    expect(visibleSections()).toHaveLength(8);
+    expect(visibleSections()).toHaveLength(9);
     expect(pick<HTMLElement>('search-empty').hidden).toBe(true);
   });
 
@@ -208,7 +208,7 @@ describe('搜索：过滤的是区块，不是 DOM 结构', () => {
 });
 
 describe('区块清单与页面结构一一对应', () => {
-  it('八个区块：顺序一致、每个都有区块元素与导航项、每个都有别名表', async () => {
+  it('九个区块：顺序一致、每个都有区块元素与导航项、每个都有别名表', async () => {
     await seedSettings();
     await loadOptions();
     const { SECTIONS } = await import('../../src/options/options');
@@ -220,6 +220,7 @@ describe('区块清单与页面结构一一对应', () => {
       'glossary',
       'site-rules',
       'prompt',
+      'advanced',
       'cache',
       'privacy',
     ]);
@@ -262,6 +263,7 @@ describe('区块清单与页面结构一一对应', () => {
       glossary: '内容控制',
       'site-rules': '内容控制',
       prompt: '内容控制',
+      advanced: '内容控制',
       cache: '数据',
       privacy: '数据',
     };

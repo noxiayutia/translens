@@ -2,10 +2,10 @@
   "manifest_version": 3,
   "name": "TransLens",
   "version": "0.1.0",
+  "minimum_chrome_version": "102",
   "description": "沉浸式网页翻译：默认只显示译文（可切换双语对照），支持自建 OpenAI 兼容 API（DeepSeek / OpenAI / Ollama 等）。",
   "permissions": ["storage", "contextMenus", "activeTab"],
   "host_permissions": [],
-  "optional_host_permissions": ["http://*/*", "https://*/*"],
   "background": { "service_worker": "background.js", "type": "module" },
   "icons": {
     "16": "icons/16.png",
@@ -29,12 +29,12 @@
       "matches": ["http://*/*", "https://*/*"],
       "js": ["content.js"],
       "run_at": "document_idle",
-      "all_frames": false
+      "all_frames": true
     }
   ],
   "commands": {
     "toggle-translate": {
-      "suggested_key": { "default": "Alt+T" },
+      "suggested_key": { "default": "Alt+W" },
       "description": "翻译/还原当前页面"
     }
   }

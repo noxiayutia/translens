@@ -28,7 +28,13 @@ const OPTIONS = { targetLang: 'zh-Hans', pageHasKana: false };
 
 function analyze(target: EventTarget, options: typeof OPTIONS | null = OPTIONS): Diagnosis {
   // 观察者读数在接线层才注入，分析内核不依赖它（这里的 null 就是"没有观察者信息"）。
-  return diagnoseElement(target, { scanOptions: () => options, stats: () => null });
+  // 正文读数是**必填**依赖（见 DiagnoseDeps.mainContent 的注释）：纯分析场景也要显式
+  // 给出"这一轮用的哪一档"，不允许用"没接线"冒充一个开关值。
+  return diagnoseElement(target, {
+    scanOptions: () => options,
+    stats: () => null,
+    mainContent: () => ({ enabled: false, reason: 'body · text 0' }),
+  });
 }
 
 /** 一份观察者读数的现场（M1 的三分要靠它区分：页面到底翻译了没有、这一段进没进过账本）。 */
@@ -49,7 +55,11 @@ function stats(overrides: Partial<IncrementalStats> = {}): IncrementalStats {
 
 /** 带观察者读数的分析（纯分析场景没有观察者，这里的读数就是接线层会喂进来的那些）。 */
 function analyzeWithStats(target: EventTarget, reading: IncrementalStats | null): Diagnosis {
-  return diagnoseElement(target, { scanOptions: () => OPTIONS, stats: () => reading });
+  return diagnoseElement(target, {
+    scanOptions: () => OPTIONS,
+    stats: () => reading,
+    mainContent: () => ({ enabled: false, reason: 'body · text 0' }),
+  });
 }
 
 /**
@@ -369,7 +379,7 @@ describe('诊断分析：不改变页面（分析是纯读）', () => {
     expect(diagnosis.finding.reason).toBe('page-idle');
     expect(diagnosis.finding.text).toContain('还没开始翻译');
     // 用户要的下一步就在这里（触发方式不该只写在文档里）。
-    expect(diagnosis.finding.text).toContain('Alt+T');
+    expect(diagnosis.finding.text).toContain('Alt+W');
     // 一句"已采集"会把排查引向不存在的请求/渲染 bug——这是 M1 要修的原文案。
     expect(diagnosis.finding.text).not.toContain('已采集');
   });
@@ -391,18 +401,20 @@ describe('诊断输出：页面内两行 / 剪贴板全文', () => {
     expect(lines[1]).toContain('观察者：未知');
   });
 
-  it('剪贴板全文：结论 + 元素路径 + 采集上下文 + 观察者状态，四行可直接粘回来', () => {
+  it('剪贴板全文：结论 + 元素路径 + 采集上下文 + 开关状态 + 正文读数 + 观察者状态，六行可直接粘回来', () => {
     document.body.innerHTML = '<p id="p">Ready to deploy</p>';
     const diagnosis = analyze(document.getElementById('p') as HTMLElement);
 
     const text = formatClipboard(diagnosis);
     const lines = text.split('\n');
 
-    expect(lines).toHaveLength(4);
+    expect(lines).toHaveLength(6);
     expect(text).toContain('【TransLens 诊断】');
     expect(text).toContain('p#p');
     // 采集上下文带上目标语言：目标语言判错是"这一段为什么没翻"的一个真实原因。
     expect(text).toContain('zh-Hans');
+    // T4：正文读数占一行（开关 + 选根理由），"只翻了半截"的排查第一眼看的就是它。
+    expect(lines[4]).toContain('mainContentOnly=false');
   });
 
   it('未翻译的页面上剪贴板全文如实写"采集上下文：无"', () => {
@@ -428,6 +440,7 @@ describe('诊断输出：页面内两行 / 剪贴板全文', () => {
         elementCount: 12345,
         pendingInteractionRescan: false,
       }),
+      mainContent: () => ({ enabled: true, reason: 'article · score 0.83 · text 8421 · link 0.02' }),
     });
 
     const text = formatClipboard(diagnosis, 3_000);
@@ -762,7 +775,7 @@ describe('F3：是谁引入的隐藏——自身 vs 祖先 × 四种隐藏方式
 });
 
 describe('M1：三种"没翻译"各自说准（页面没开翻译 / 不在账本 / 真的采了没渲染）', () => {
-  it('① 页面还没开始翻译（观察者未启用）：说"页面还没开始翻译"并提示按 Alt+T', () => {
+  it('① 页面还没开始翻译（观察者未启用）：说"页面还没开始翻译"并提示按 Alt+W', () => {
     document.body.innerHTML = '<p id="p">Ready to deploy</p>';
 
     // 页面级的那个读数就是"观察者启用没启用"（接线层喂进来的 stats）。
@@ -770,7 +783,7 @@ describe('M1：三种"没翻译"各自说准（页面没开翻译 / 不在账本
 
     expect(diagnosis.finding.reason).toBe('page-idle');
     expect(diagnosis.finding.text).toContain('还没开始翻译');
-    expect(diagnosis.finding.text).toContain('Alt+T');
+    expect(diagnosis.finding.text).toContain('Alt+W');
     expect(diagnosis.finding.text).not.toContain('已采集');
     expect(diagnosis.finding.text).not.toContain('宿主不存在');
   });

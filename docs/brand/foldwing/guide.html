@@ -1,0 +1,45 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>TransLens · 折翼标志使用指南</title>
+<style>
+@page{size:840px 1188px;margin:0}*{box-sizing:border-box}body{margin:0;color:#242320;font:15px/1.65 Arial,"Microsoft YaHei",sans-serif}
+main{width:840px;height:1188px;padding:52px 56px}
+header,section,footer{display:flex;justify-content:space-between;align-items:center}
+header{font-size:13px;letter-spacing:2px;font-weight:bold;color:#aa431b}
+h1{font-size:34px;margin:32px 0 6px}h2{font-size:19px;margin:24px 0 10px}
+p{margin:5px 0;color:#56524e}
+section{margin:20px 0 16px}
+article{display:grid;place-items:center;width:50%;background:#fff6ea;height:134px}
+article+article{background:#242320}
+aside{width:24%;font:600 14px/1.7 Arial,"Microsoft YaHei",sans-serif}
+b{display:block;height:44px;margin-bottom:7px}
+small{font-size:13px;color:#65625e;font-weight:normal}
+table{border-collapse:collapse;width:100%;font-size:14px}
+td{padding:8px 0;border-top:1px solid #e6e2dd}td:first-child{width:145px;font-weight:600}
+code{font:14px Consolas,monospace}
+footer{border-top:1px solid #ddd6cf;margin-top:28px;padding-top:14px;color:#706860;font-size:12px}
+</style>
+<main>
+<header><img src="horizontal.svg" width="164" alt="TransLens">品牌标志使用指南　 /　 01</header>
+<h1>折翼</h1>
+<p>T 和 L 沿 60° 折线分开，两翼之间保留透明间隙。字标中的 T 和 L 延续了图形的圆弧收笔。</p>
+<section><article><img src="horizontal.svg" width="260" alt="浅底版"></article><article><img src="horizontal-dark.svg" width="260" alt="深底版"></article></section>
+<h2>01　选择版本</h2>
+<table>
+<tr><td>浏览器工具栏</td><td><code>extension/</code> 含 16、32、48、128 px 的透明 PNG。16 px 使用加宽留白的小尺寸版。</td></tr>
+<tr><td>设置页与弹窗</td><td><code>horizontal.svg</code> 用于浅底，深底用 <code>horizontal-dark.svg</code>。建议宽度至少 120 px。</td></tr>
+<tr><td>头像与封面</td><td>单独图形用 <code>symbol.svg</code>，竖排组合用 <code>stacked.svg</code>，独立字标用 <code>wordmark.svg</code>。</td></tr>
+<tr><td>单色与深色</td><td>黑白文件名含 <code>black</code> 或 <code>white</code>，反白图形已略微收细。橙色单色图形用 <code>mono.svg</code>。</td></tr>
+<tr><td>网站与应用</td><td><code>web/</code> 含 favicon、应用图标和清单。示例路径以站点根目录为准。</td></tr>
+</table>
+<h2>02　数字配色</h2>
+<section>
+<aside><b style="background:#C94E20"></b>落日橙　#C94E20<br><small>RGB　201 / 78 / 32</small></aside>
+<aside><b style="background:#F58038"></b>杏橙　#F58038<br><small>RGB　245 / 128 / 56</small></aside>
+<aside><b style="background:#242320"></b>墨色　#242320<br><small>RGB　36 / 35 / 32</small></aside>
+<aside><b style="background:#FFF6EA"></b>象牙白　#FFF6EA<br><small>RGB　255 / 246 / 234</small></aside>
+</section>
+<p>深色背景用浅橙 #FF9669 和杏白 #FFD1A3。16 px 工具栏图标的主色提亮为 #D95823。</p>
+<h2>03　留白与交付</h2>
+<p>常规排版时，图形四周至少留出 T 横笔厚度的空间。浏览器图标请直接使用对应尺寸的文件。保持原比例和斜切留白，避免描边、投影和旋转。</p>
+<p>字标为手绘矢量路径，无需安装字体。SVG 可编辑，<code>png/</code> 提供透明背景位图。印刷前应按实际纸张与色彩配置打样。</p>
+<footer>TransLens　 /　 Foldwing<span>数字版　 ·　 sRGB</span></footer>
+</main></html>

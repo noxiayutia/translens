@@ -12,15 +12,18 @@
 // 只改了前后空白，同样的段落也会重翻一遍。这是"存原文（不 trim）"这个决定的**代价**——
 // 多一个键、多翻一次；可接受（界面上也如实说了"提示词是缓存键的一部分，改过之后同样的段落
 // 会重新翻译一次"），但必须写在这里，别让后来者以为 trim 只是显示层的事。
+import { PROMPT_PRESETS, type PromptPreset } from '../../shared/settings';
+import { fillSelect } from '../dom';
 import type { Section, SectionContext } from '../section';
 
 const promptArea = document.getElementById('system-prompt') as HTMLTextAreaElement;
+const presetSelect = document.getElementById('prompt-preset') as HTMLSelectElement;
 const status = document.getElementById('prompt-status') as HTMLElement;
 
 export const promptSection: Section = {
   id: 'prompt',
   title: '自定义提示词',
-  aliases: ['提示词', 'prompt', '系统提示', '语气', '文体'],
+  aliases: ['提示词', 'prompt', '系统提示', '语气', '文体', '翻译风格', '风格预设'],
 
   bind(ctx: SectionContext): void {
     promptArea.addEventListener('change', () => {
@@ -28,11 +31,27 @@ export const promptSection: Section = {
       // `ctx.save` 不抛（成功/失败都进状态行），所以这里不需要额外的兜底包装。
       void ctx.save(status, '保存提示词失败', { systemPrompt: promptArea.value });
     });
+    presetSelect.addEventListener('change', () => {
+      void (async () => {
+        const ok = await ctx.save(status, '保存翻译风格失败', {
+          promptPreset: presetSelect.value as PromptPreset,
+        });
+        if (ok) return;
+        // 保存失败时把下拉拨回真正生效的那一档。
+        const current = ctx.settings();
+        if (current !== null) presetSelect.value = current.promptPreset;
+      })();
+    });
   },
 
   mount(ctx: SectionContext): void {
     const current = ctx.settings();
     if (current === null) return;
+    fillSelect(
+      presetSelect,
+      PROMPT_PRESETS.map((preset) => ({ value: preset.value, label: preset.label })),
+      current.promptPreset,
+    );
     promptArea.value = current.systemPrompt;
   },
 };

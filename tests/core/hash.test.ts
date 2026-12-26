@@ -28,6 +28,7 @@ describe('buildCacheKey', () => {
     targetLang: 'zh-Hans',
     glossaryHash: '',
     promptHash: '',
+    tokenSignature: '',
     text: 'Hello world',
   };
 
@@ -43,6 +44,17 @@ describe('buildCacheKey', () => {
     expect(buildCacheKey({ ...base, glossaryHash: 'abc' })).not.toBe(key);
     expect(buildCacheKey({ ...base, promptHash: 'abc' })).not.toBe(key);
     expect(buildCacheKey({ ...base, configHash: 'cfg-openai-gpt-4o' })).not.toBe(key);
+  });
+
+  /**
+   * token 指纹（T1 风险第 2 条，静默错译）：段文本里行内代码是占位符，
+   * `Call {{1}} once` 在 `useEffect` / `useLayoutEffect` 两种页面上**逐字相同**。
+   * 少了这一项就会命中同一条缓存 —— 用户看到后一个标识符被翻成前一个，且无法自愈。
+   */
+  it('同样的文本 + 不同的 token 指纹得到不同的 key', () => {
+    const withToken = { ...base, text: 'Call {{1}} once', tokenSignature: 'useEffect' };
+    expect(buildCacheKey(withToken)).not.toBe(buildCacheKey({ ...withToken, tokenSignature: 'useLayoutEffect' }));
+    expect(buildCacheKey(withToken)).toBe(buildCacheKey({ ...withToken }));
   });
 
   /**

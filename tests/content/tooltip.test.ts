@@ -12,12 +12,14 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  createTooltipOwner,
   hideTooltip,
   isTooltipVisible,
   layoutTooltip,
   positionTooltip,
   setActionLabel,
   showTooltip,
+  subscribeTooltipLifecycle,
 } from '../../src/content/tooltip';
 import { declarations, hasRule, type Declarations } from '../helpers/css';
 import { dispatchSynthetic, dispatchTrusted } from '../helpers/trusted-events';
@@ -952,5 +954,80 @@ describe('hoverIntent：指针停在气泡上满延时才触发', () => {
     pointerArrives();
     await vi.advanceTimersByTimeAsync(DELAY);
     expect(second).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('唯一所有者与增量文本游标', () => {
+  it('新所有者 show / hideTooltip 同步释放旧所有者，旧的 update/append 不再生效', () => {
+    const releaseA = vi.fn();
+    const releaseB = vi.fn();
+    const a = createTooltipOwner(releaseA);
+    const b = createTooltipOwner(releaseB);
+
+    a.show(RECT, { text: 'A', state: 'pending' });
+    expect(a.isActive()).toBe(true);
+    a.append('你');
+    b.show(RECT, { text: 'B', state: 'pending' });
+    expect(releaseA).toHaveBeenCalledTimes(1);
+    expect(a.isActive()).toBe(false);
+    expect(a.append('迟到')).toBe(false);
+    expect(a.update(RECT, { text: '迟到译文' })).toBe(false);
+    expect(bubbleText()).toBe('B');
+
+    hideTooltip();
+    expect(releaseB).toHaveBeenCalledTimes(1);
+    expect(b.isActive()).toBe(false);
+  });
+
+  it('append 首段替换占位文案，后续只安全追加文本节点；update 延长时按游标只补后缀', () => {
+    const owner = createTooltipOwner();
+    owner.show(RECT, { text: '翻译中…', state: 'pending' });
+    owner.append('<b>你');
+    owner.append('好</b>');
+    expect(bubbleText()).toBe('<b>你好</b>');
+    expect(host()?.shadowRoot?.querySelectorAll('b, img, script')).toHaveLength(0);
+    const firstNode = liveRegion()?.firstChild;
+
+    owner.update(RECT, { text: '<b>你好</b>世界' });
+    expect(bubbleText()).toBe('<b>你好</b>世界');
+    // 延长只追加后缀：已有文本节点保留，不重建整段。
+    expect(liveRegion()?.firstChild).toBe(firstNode);
+  });
+
+  it('show/hide 都会通知生命周期订阅（悬停用来作废未到点的延时）', () => {
+    const changes = vi.fn();
+    const unsubscribe = subscribeTooltipLifecycle(changes);
+    showTooltip(RECT, { text: '第一屏' });
+    hideTooltip();
+    unsubscribe();
+    showTooltip(RECT, { text: '第二屏' });
+    expect(changes).toHaveBeenCalledTimes(2);
+  });
+
+  it('部分译文中断：notice 挂在 .jy-text 下方并走 textContent，主文本保持可读颜色，下次渲染自动清理', () => {
+    const owner = createTooltipOwner();
+    owner.show(RECT, { text: '翻译中…', state: 'pending' });
+    owner.append('已到达的半句');
+    const firstNode = liveRegion()?.firstChild;
+
+    const evilNotice = '<img src=x onerror=alert(1)>流式中断';
+    owner.update(RECT, { text: '已到达的半句', notice: evilNotice, state: 'error' });
+
+    expect(bubbleNode()?.getAttribute('data-state')).toBe('error');
+    expect(bubbleNode()?.hasAttribute('data-has-notice')).toBe(true);
+    expect(bubbleText()).toBe('已到达的半句');
+    expect(liveRegion()?.firstChild).toBe(firstNode);
+    const notice = host()?.shadowRoot?.querySelector('.jy-notice');
+    expect(notice?.textContent).toBe(evilNotice);
+    expect(notice?.getAttribute('role')).toBe('alert');
+    expect(notice?.previousElementSibling).toBe(liveRegion());
+    expect(host()?.shadowRoot?.querySelectorAll('img, script')).toHaveLength(0);
+    expect(decls('.jy-bubble[data-state="error"][data-has-notice] .jy-text {')['color']).toBe('var(--jy-text)');
+    expect(decls('.jy-notice {')['color']).toBe('var(--jy-danger)');
+
+    // 切回普通译文时，notice 节点与属性一并摘干净。
+    owner.update(RECT, { text: '完整译文' });
+    expect(bubbleNode()?.hasAttribute('data-has-notice')).toBe(false);
+    expect(host()?.shadowRoot?.querySelector('.jy-notice')).toBeNull();
   });
 });

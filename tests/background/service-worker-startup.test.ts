@@ -10,6 +10,11 @@
  *
  * 反面证据（为什么不是"只断言 prune 存在"）：坏条目被真的删掉、近似计数被校正成真实
  * 条目数、而且裁剪用的是**设置里的**上限——把启动那两行 prune 拿掉，本文件的断言全红。
+ *
+ * **本文件把 `cacheTtlDays` 显式设成 0**（永久）：它测的是"上限裁剪 + 形状自愈"，
+ * 不是保留期。留着默认的 30 天，夹具里那些 `t` 很旧的条目会被 TTL 先删掉，"最旧的一条
+ * 是否被上限裁掉"就变成了"TTL 是否生效"的间接读数——两个机制混在一条断言里，
+ * 谁也说不清红了是哪个坏了。保留期的启动接线由 `service-worker-startup-ttl.test.ts` 单独守。
  */
 import { beforeAll, describe, expect, it } from 'vitest';
 import { TranslationCache } from '../../src/core/cache';
@@ -31,18 +36,25 @@ const CONFIGURED_MAX_ENTRIES = 100;
 /** 条目总数比上限多一条：裁剪是否生效只差在"最旧的那条还在不在"。 */
 const TOTAL_ENTRIES = CONFIGURED_MAX_ENTRIES + 1;
 
-/** 最旧的那条（`t` 为 0），超限裁剪按 `t` 从小到大删，它必须先出局。 */
+/** 最旧的那条（`t` 最小），超限裁剪按 `t` 从小到大删，它必须先出局。 */
 const OLDEST_KEY = { local: 'jt:oldest-local', session: 'jt:oldest-session' };
 
 /** 与新条目一起落盘的近似计数：只有全量扫描才能把它校正回真实值。 */
 const DRIFTED_META = TOTAL_ENTRIES + 97;
 
-/** `n` 条形状正确的条目，`t` 从 0 递增（0 号即最旧的那条）。 */
+/**
+ * `n` 条形状正确的条目，`t` 从"100 秒前"递增到"刚刚"（0 号即最旧的那条）。
+ *
+ * 用接近真实的时钟而不是 `0` 开始的序号：这样夹具在"TTL 被误开"时不会自己坏掉，
+ * 这条文件测的永远是上限裁剪。
+ */
+const NOW = Date.now();
+
 function validEntries(prefix: string, count: number): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (let index = 0; index < count; index += 1) {
     const key = index === 0 ? OLDEST_KEY[prefix as 'local' | 'session'] : `jt:${prefix}-${index}`;
-    out[key] = { v: `${prefix} 译文 ${index}`, t: index };
+    out[key] = { v: `${prefix} 译文 ${index}`, t: NOW - (count - index) * 1000 };
   }
   return out;
 }
@@ -53,7 +65,12 @@ const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 
 beforeAll(async () => {
   // 坏数据 + 设置必须先于 import 就位：启动那两行只认 import 那一刻的存储内容。
   await stub.storage.local.set({
-    [SETTINGS_KEY]: { version: CURRENT_VERSION, cacheMaxEntries: CONFIGURED_MAX_ENTRIES },
+    [SETTINGS_KEY]: {
+      version: CURRENT_VERSION,
+      cacheMaxEntries: CONFIGURED_MAX_ENTRIES,
+      // 显式关掉保留期（见文件头）：本文件只测上限裁剪与形状自愈。
+      cacheTtlDays: 0,
+    },
     ...validEntries('local', TOTAL_ENTRIES),
     'jt:broken-local': BROKEN,
     'jt:meta': { n: DRIFTED_META },

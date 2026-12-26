@@ -21,7 +21,7 @@ import type { MockInstance } from 'vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installChromeStub, type ChromeStub } from '../helpers/chrome-stub';
 import { MSG, type PageState, type TranslateItemResult } from '../../src/shared/messages';
-import { CURRENT_VERSION, SETTINGS_KEY } from '../../src/shared/settings';
+import { AUTO_TRANSLATE_HINT_KEY, CURRENT_VERSION, SETTINGS_KEY } from '../../src/shared/settings';
 
 /** 从生产消息类型里取"内容脚本发出的那一条"的形状，不手抄 payload 结构。 */
 type SentMessage = { type: string; payload: { items: Array<{ id: string; text: string }>; targetLang?: string } };
@@ -427,6 +427,11 @@ describe('内容脚本编排：翻译整页', () => {
    * 按钮文字从 SKIP_TAGS 放开后，双语与仅译文两种显示模式都要走到"发请求→渲染"。
    */
   it('仅译文模式：导航按钮里的文字被翻译', async () => {
+    // P2 起 `skipPageChrome` 默认 true（整页模式跳过导航 / 页脚）。这条用例专门测试
+    // 「关闭导航跳过时 `<nav>` 内按钮文字的仅译文渲染」，所以显式把它关掉。
+    await chromeStub.storage.local.set({
+      [SETTINGS_KEY]: { version: CURRENT_VERSION, skipPageChrome: false },
+    });
     mount(
       '<nav><ul><li><button type="button" aria-expanded="false">' +
         '<span>Products</span><svg viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg>' +
@@ -534,7 +539,6 @@ describe('内容脚本编排：翻译整页', () => {
       { code: 'AUTH', label: '鉴权失败', retry: false },
       { code: 'TOO_LONG', label: '文本过长', retry: false },
       { code: 'BAD_RESPONSE', label: '响应分段错乱', retry: false },
-      { code: 'ABORTED', label: '请求已取消', retry: false },
       { code: 'UNKNOWN', label: '未知错误', retry: false },
       // 没有错误码的失败（响应形状不符、后台漏了这条）是"这次没拿到结果"，不是"这段翻不了"。
       { code: undefined, label: '没有错误码', retry: true },
@@ -727,7 +731,7 @@ describe('内容脚本编排：翻译整页', () => {
    * 静默吞掉（响应照回，页面什么都不做）。它当时把"没有第二个宿主、没有第二个请求"当成
    * 期望，而那个现象正是缺陷本身——还原已经把 renderer 置空，此刻唯一能拦住第二次触发的
    * 就是 running，而 running 是上一轮的事，跟"页面现在是否需要翻译"无关。
-   * Alt+T 连按两下（第一次翻译、第二次还原，再按一下翻译）就能触到这条路径。
+   * Alt+W 连按两下（第一次翻译、第二次还原，再按一下翻译）就能触到这条路径。
    * 现在改成钉正确行为：还原接管在飞的一轮并当场放行下一次翻译。
    */
   it('还原后立即再触发翻译（running 守卫已释放）：第二轮真的跑起来', async () => {
@@ -873,6 +877,7 @@ describe('内容脚本编排：翻译整页', () => {
     const host = p.querySelector('jy-translation') as Element;
     expect(host.parentElement).toBe(p);
     expect(visibleTextOf(p)).toBe(translate('Click here now'));
+    expect(host.shadowRoot?.querySelector('a')?.pathname).toBe('/x');
   });
 
   it('还原逐字节：body.outerHTML 与翻译前完全相同（含链接、图片与嵌套结构）', async () => {
@@ -891,7 +896,7 @@ describe('内容脚本编排：翻译整页', () => {
     const before = document.body.outerHTML;
     const { worker, contentListener } = await loadContentScript();
     // 译文用固定标记、不含原文：这样"可见文本里只有译文"才是一条真断言。
-    worker.mockImplementation(autoReply(() => 'MOCK'));
+    worker.mockImplementation(autoReply((text) => text.includes('{{1}}') ? '{{1}}MOCK{{2}}' : 'MOCK'));
 
     await dispatch(contentListener, MSG.TRANSLATE_PAGE);
 
@@ -925,6 +930,16 @@ describe('内容脚本编排：翻译整页', () => {
     const restored = await dispatch(contentListener, MSG.TOGGLE_PAGE);
     expect(restored.translated).toBe(false);
     expect(hosts()).toHaveLength(0);
+
+    /**
+     * 主帧定完方向要请后台扇出（`all_frames: true` 之后子帧靠这条跟上）。
+     * 方向必须与主帧实际做的动作一致：`translate` → `restore` 的顺序就是按两次键的顺序。
+     */
+    const fanouts = worker.mock.calls
+      .map(([message]) => message as { type?: string; payload?: { action?: string } })
+      .filter((message) => message.type === MSG.FANOUT_ACTION)
+      .map((message) => message.payload?.action);
+    expect(fanouts).toEqual(['translate', 'restore']);
   });
 });
 
@@ -941,12 +956,18 @@ describe('内容脚本编排：消息接口', () => {
    * 右键菜单的选区消息从 Plan 1 的"有意忽略"变成实际实现（WU·Plan2 划词单元）：
    * 内容脚本接管并回执 `{ok:true}`；读不到选区时用菜单带来的 payload.text 兜底
    * （jsdom 的 `window.getSelection().rangeCount` 恒为 0，正是这条路径），
-   * 发一条正常的 TRANSLATE_TEXTS 请求，结果进浮层，不动页面。
+   * 通过独立 Port 请求译文，结果进浮层，不动页面。
    */
   it('TRANSLATE_SELECTION 走划词路径：兜底文本发起一次翻译并显示在气泡里', async () => {
     mount('<p>Hello world</p>');
     const { worker, contentListener } = await loadContentScript();
-    worker.mockImplementation(autoReply());
+    chromeStub.runtime.onConnect.addListener(port => {
+      expect(port.name).toBe('translate-stream');
+      port.onMessage.addListener(message => {
+        expect(message).toEqual({ type: 'start', text: 'Hello world' });
+        port.postMessage({ type: 'done', text: '译:Hello world' });
+      });
+    });
 
     const result = dispatchIgnored(contentListener, {
       type: MSG.TRANSLATE_SELECTION,
@@ -955,10 +976,7 @@ describe('内容脚本编排：消息接口', () => {
     expect(result.returned).toBe(false);
     expect(result.responded).toBe(true);
     await settle();
-
-    const batches = sentBatches(worker);
-    expect(batches).toHaveLength(1);
-    expect(batches[0].map((item) => item.text)).toEqual(['Hello world']);
+    expect(sentBatches(worker)).toEqual([]);
     const bubble = document.querySelector('[data-jy-tooltip]');
     expect(bubble?.shadowRoot?.textContent).toContain('译:Hello world');
     // 浮层挂 documentElement：页面内容一个字节都不动。
@@ -1225,7 +1243,8 @@ describe('内容脚本编排：失败与边界', () => {
       });
     };
 
-    const progressText = () => document.getElementById('jy-progress')?.textContent ?? null;
+    const progressText = () =>
+      document.getElementById('jy-progress')?.shadowRoot?.querySelector('.jy-progress-box')?.textContent ?? null;
     const assertInvariant = () => {
       const matched = /已译 (\d+)\/(\d+) 段/.exec(progressText() ?? '');
       expect(matched).not.toBeNull();
@@ -1287,8 +1306,10 @@ describe('内容脚本编排：失败与边界', () => {
     const { contentListener } = await loadContentScript();
 
     const originalSendMessage = chromeStub.runtime.sendMessage;
+    let sessionId = '';
     const sentItems: Array<Array<{ id: string }>> = [];
     chromeStub.runtime.sendMessage = (message: unknown) => {
+      sessionId = (message as { payload: { sessionId: string } }).payload.sessionId;
       sentItems.push((message as { payload: { items: Array<{ id: string }> } }).payload.items);
       return new Promise<never>(() => {});
     };
@@ -1299,7 +1320,7 @@ describe('内容脚本编排：失败与边界', () => {
 
     const firstBatchIds = sentItems[0].map((item) => item.id);
     // 这是一条"推"消息：内容脚本处理完**不回应也不保持通道**（后台发它只是为了改文案）。
-    const handled = contentListener({ type: MSG.ATTEMPT, payload: { ids: firstBatchIds, attempt: 2 } }, {}, () => {});
+    const handled = contentListener({ type: MSG.ATTEMPT, payload: { sessionId, ids: firstBatchIds, attempt: 2 } }, {}, () => {});
     expect(handled).toBe(false);
 
     const textFor = (id: string) =>
@@ -1399,7 +1420,8 @@ describe('内容脚本编排：失败与边界', () => {
         results: items[n].map((item) => ({ id: item.id, text: null, code: 'RATE_LIMIT', message: '接口限流，请稍后重试' })),
       });
     };
-    const progressText = () => document.getElementById('jy-progress')?.textContent ?? null;
+    const progressText = () =>
+      document.getElementById('jy-progress')?.shadowRoot?.querySelector('.jy-progress-box')?.textContent ?? null;
 
     const state = dispatchWithoutFallbackTimer(contentListener, MSG.TRANSLATE_PAGE);
     // 40 段 → 4 批，每一批都整批 429。
@@ -1914,8 +1936,12 @@ describe('内容脚本编排：含假名页面的纯汉字段落不再被跳过'
     const scan = spyOnBodyTextContent();
     try {
       await dispatch(contentListener, MSG.TRANSLATE_PAGE);
-      // 恰好 1 次：0 = 没扫描（纯汉字段会被跳过），61 = 每段扫一遍（性能红线）。
-      expect(scan.count()).toBe(1);
+      // 恰好 2 次（T4 之前是 1 次）：
+      //   ① 页面级假名扫描 1 次；
+      //   ② 正文识别给 body 打的那个基线分 1 次（`pickMainRoot` 要比"候选 vs 整页"）。
+      // 两个都是**每轮一次**，不是每段一次。0 = 没扫描（纯汉字段会被跳过），
+      // 61 = 每段扫一遍（性能红线，这条用例真正要挡的那一头）。
+      expect(scan.count()).toBe(2);
       // 扫描确实用上了：全部段落都进了请求（含无假名的纯汉字段）。
       expect(sentBatches(worker).flat()).toHaveLength(61);
     } finally {
@@ -2044,7 +2070,7 @@ describe('内容脚本编排：站点规则「永不翻译」只拦整页翻译'
    * 钉住**闸的落点**，而不是只钉"有没有闸"。
    *
    * 三个整页翻译入口里只有右键菜单发 `TRANSLATE_PAGE`（`background/service-worker.ts:76`）；
-   * Alt+T（同文件 `:70` 的 `toggle-translate`）与弹窗主按钮（`popup/popup.ts:278`）
+   * Alt+W（同文件 `:70` 的 `toggle-translate`）与弹窗主按钮（`popup/popup.ts:278`）
    * 发的都是 `TOGGLE_PAGE`——**两个入口走这一条**。拦在 `translatePage()` 里对两条都成立，
    * 但这句话必须有读数：把闸挪进消息层 `if (type === MSG.TRANSLATE_PAGE)` 那个分支
    * （最自然的错误落点）时，本 describe 其余用例派发的是 TRANSLATE_PAGE、TOGGLE_PAGE 的
@@ -2054,7 +2080,7 @@ describe('内容脚本编排：站点规则「永不翻译」只拦整页翻译'
    * 前提是页面**还没翻译**（未翻译态才会进 `runTranslate()`；已翻译态走 restorePage()，
    * 那是隔壁那条"还原不受约束"的用例管的方向）。
    */
-  it('Alt+T / 弹窗主按钮那条路（TOGGLE_PAGE）同样被拦：未翻译的 never 站不新起一轮', async () => {
+  it('Alt+W / 弹窗主按钮那条路（TOGGLE_PAGE）同样被拦：未翻译的 never 站不新起一轮', async () => {
     vi.stubGlobal('location', { hostname: 'blocked.example.com' });
     await chromeStub.storage.local.set({
       [SETTINGS_KEY]: {
@@ -2130,8 +2156,8 @@ describe('内容脚本编排：站点规则「永不翻译」只拦整页翻译'
    * 本 describe 最有价值的一条：**被拦下不等于把守卫卡住**。
    *
    * `translatePage()` 提前 return 之前必须把 `running` 收回 false，否则下一次翻译会被
-   * 它自己的入口守卫静默吞掉——用户"解除规则后再按 Alt+T"看到的就是一片安静。
-   * 这个 bug 本仓库真踩过（`restorePage()` 漏清 running，Alt+T 连按两下没反应），
+   * 它自己的入口守卫静默吞掉——用户"解除规则后再按 Alt+W"看到的就是一片安静。
+   * 这个 bug 本仓库真踩过（`restorePage()` 漏清 running，Alt+W 连按两下没反应），
    * 一个忘了复位的早退就是它换了个入口复发。删掉实现里那行 `running = false` 必须让这条红。
    */
   it('命中 never 被拦下之后守卫已收回：解除规则再触发一次要真的翻译', async () => {
@@ -2178,7 +2204,13 @@ describe('内容脚本编排：站点规则「永不翻译」只拦整页翻译'
     });
     mount('<p>Hello world</p>');
     const { worker, contentListener } = await loadContentScript();
-    worker.mockImplementation(autoReply());
+    chromeStub.runtime.onConnect.addListener(port => {
+      expect(port.name).toBe('translate-stream');
+      port.onMessage.addListener(message => {
+        expect(message).toEqual({ type: 'start', text: 'Hello world' });
+        port.postMessage({ type: 'done', text: '译:Hello world' });
+      });
+    });
 
     const result = dispatchIgnored(contentListener, {
       type: MSG.TRANSLATE_SELECTION,
@@ -2186,10 +2218,358 @@ describe('内容脚本编排：站点规则「永不翻译」只拦整页翻译'
     });
     expect(result.responded).toBe(true);
     await settle();
-
-    expect(sentBatches(worker).flat().map((item) => item.text)).toEqual(['Hello world']);
+    expect(sentBatches(worker)).toEqual([]);
     expect(document.querySelector('[data-jy-tooltip]')?.shadowRoot?.textContent).toContain('译:Hello world');
     // 页面一个字节都不动：划词本来就不写页面，规则也不该把它一起掐掉。
     expect(document.body.innerHTML).toBe('<p>Hello world</p>');
+  });
+});
+
+/**
+ * 自动翻译的接线：判据在 `content/auto-translate.ts`（纯函数、有单测），这里只钉
+ * **它真的接到了整页翻译那条路上**——打开页面、不按任何键，请求自己发出去。
+ *
+ * 内容脚本读的是 `AUTO_TRANSLATE_HINT_KEY` 那个小键（不是整份设置，见 T2 的惰性化），
+ * 所以这里种的是提示而不是设置。提示由 `saveSettings` 与设置同一次写入。
+ *
+ * 时序：`scheduleAutoTranslate()` 在模块 import 时启动，先 `await` 一次存储读取，再
+ * `setTimeout`。所以每个用例都要先 `loadContentScript()` 装好对端替身，再等条件成立。
+ */
+describe('内容脚本编排：自动翻译', () => {
+  interface HintRule {
+    pattern: string;
+    action: 'never' | 'translate';
+  }
+
+  async function seedHint(hint: { delay: number; rules: HintRule[]; engineReady: boolean }): Promise<void> {
+    await chromeStub.storage.local.set({ [AUTO_TRANSLATE_HINT_KEY]: hint });
+  }
+
+  it('规则「总是翻译」+ 引擎可用：打开页面就发请求，不用按键', async () => {
+    await seedHint({
+      delay: 0,
+      rules: [{ pattern: location.hostname, action: 'translate' }],
+      engineReady: true,
+    });
+    mount('<p>Hello world</p>');
+
+    const { worker } = await loadContentScript();
+    worker.mockImplementation(autoReply());
+
+    await waitFor(() => translateRequests(worker).length > 0);
+    expect(sentBatches(worker).flat().map((item) => item.text)).toEqual(['Hello world']);
+  });
+
+  it('没有规则、延时 0（默认）：不自动翻', async () => {
+    await seedHint({ delay: 0, rules: [], engineReady: true });
+    mount('<p>Hello world</p>');
+
+    const { worker } = await loadContentScript();
+    worker.mockImplementation(autoReply());
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(translateRequests(worker)).toHaveLength(0);
+  });
+
+  it('延时 5 秒时不会立刻发：定时器真的在等', async () => {
+    await seedHint({ delay: 5, rules: [], engineReady: true });
+    mount('<p>Hello world</p>');
+
+    const { worker } = await loadContentScript();
+    worker.mockImplementation(autoReply());
+
+    // 30ms 远小于 5 秒：这里要证明的是"没有立刻发"，不是"永远不发"。
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(translateRequests(worker)).toHaveLength(0);
+  });
+
+  it('「永不翻译」压过延时：等多久都不发', async () => {
+    await seedHint({
+      delay: 0,
+      rules: [{ pattern: location.hostname, action: 'never' }],
+      engineReady: true,
+    });
+    mount('<p>Hello world</p>');
+
+    const { worker } = await loadContentScript();
+    worker.mockImplementation(autoReply());
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(translateRequests(worker)).toHaveLength(0);
+  });
+
+  it('引擎没配好（engineReady = false）：不自动翻，也不弹错误', async () => {
+    await seedHint({
+      delay: 0,
+      rules: [{ pattern: location.hostname, action: 'translate' }],
+      engineReady: false,
+    });
+    mount('<p>Hello world</p>');
+
+    const { worker } = await loadContentScript();
+    worker.mockImplementation(autoReply());
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(translateRequests(worker)).toHaveLength(0);
+    expect(document.querySelector('.jinyi-toast')).toBeNull();
+  });
+
+  it('没有提示（老用户没保存过设置）：不自动翻，也不报错', async () => {
+    mount('<p>Hello world</p>');
+
+    const { worker } = await loadContentScript();
+    worker.mockImplementation(autoReply());
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(translateRequests(worker)).toHaveLength(0);
+  });
+});
+
+
+describe('整页会话取消', () => {
+  it.each(['item', 'batch', 'transport'])('取消不计失败、不弹提示且不残留宿主（%s）', async (kind) => {
+    mount('<p>This paragraph should remain untouched.</p>');
+    const { worker, contentListener } = await loadContentScript();
+    worker.mockImplementation(engineErrorReply('ABORTED', '请求已取消'));
+    if (kind !== 'item') {
+      chromeStub.runtime.sendMessage = async () => {
+        if (kind === 'transport') throw new DOMException('Cancelled', 'AbortError');
+        return { ok: false, code: 'ABORTED', message: '请求已取消' };
+      };
+    }
+    const state = await dispatch(contentListener, MSG.TRANSLATE_PAGE);
+    expect(state).toMatchObject({ translated: false, failed: 0 });
+    expect(hosts()).toHaveLength(0);
+    expect(document.getElementById('jy-toast')).toBeNull();
+  });
+
+  it.each(['turbo:before-visit', 'popstate', 'pagehide', 'pjax:start', 'href', 'scope', 'model', 'language', 'toggle'])(
+    '%s 中止在飞请求、排队任务与冻结重发',
+    async (event) => {
+      mount(Array.from({ length: 80 }, (_, i) => `<p>Long enough paragraph number ${i}</p>`).join(''));
+      const addListener = vi.fn();
+      Object.assign(chromeStub.storage, { onChanged: { addListener } });
+      const { contentListener } = await loadContentScript();
+      const messages: Array<{ type: string; payload: { sessionId: string } }> = [];
+      chromeStub.runtime.sendMessage = (message: unknown) => {
+        messages.push(message as typeof messages[number]);
+        return new Promise<never>(() => {});
+      };
+      vi.useFakeTimers();
+      const pending = dispatchWithoutFallbackTimer(contentListener, MSG.TRANSLATE_PAGE);
+      await vi.advanceTimersByTimeAsync(0);
+      const requests = () => messages.filter(isTranslateRequest);
+      expect(requests()).toHaveLength(2);
+      const id = requests()[0].payload.sessionId;
+      expect(id).toBeTruthy();
+      expect(requests()[1].payload.sessionId).toBe(id);
+      if (event === 'scope') await dispatch(contentListener, MSG.SET_PAGE_SCOPE, { mainContentOnly: false });
+      else if (event === 'toggle') await dispatch(contentListener, MSG.TOGGLE_PAGE);
+      else if (event === 'href') {
+        history.pushState({}, '', '?new-page');
+        await vi.advanceTimersByTimeAsync(250);
+        history.replaceState({}, '', '/');
+      } else if (event === 'language') {
+        addListener.mock.calls[0][0]({
+          [SETTINGS_KEY]: { oldValue: { targetLang: 'en' }, newValue: { targetLang: 'ja' } },
+        }, 'local');
+      } else if (event === 'model') {
+        const config = (activeModel: string) => ({ engineId: 'x', profiles: [{ id: 'x', activeModel }] });
+        addListener.mock.calls[0][0]({ [SETTINGS_KEY]: { oldValue: config('a'), newValue: config('b') } }, 'local');
+      } else {
+        const target = event === 'pagehide' || event === 'popstate' ? window : document;
+        target.dispatchEvent(new Event(event));
+      }
+      expect(messages.filter((m) => m.type === MSG.CANCEL_TRANSLATION)).toEqual([
+        { type: MSG.CANCEL_TRANSLATION, payload: { sessionId: id } },
+      ]);
+      await pending;
+      vi.setSystemTime(Date.now() + 150_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(requests()).toHaveLength(2);
+      expect(hosts()).toHaveLength(0);
+      expect(document.querySelector('#jy-toast, #jy-progress')).toBeNull();
+    },
+  );
+});
+
+describe('整页翻译的视口调度', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  interface Place {
+    top: number;
+    left?: number;
+    width?: number;
+    height?: number;
+  }
+
+  async function viewportPage(
+    texts: string[],
+    options: { single?: boolean; positions?: Place[] } = {},
+  ) {
+    mount(texts.map(text => '<p>' + text + '</p>').join(''));
+    const paragraphs = Array.from(document.querySelectorAll('p'));
+    options.positions?.forEach((place, index) => {
+      const paragraph = paragraphs[index] as HTMLElement;
+      vi.spyOn(paragraph, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(place.left ?? 0, place.top, place.width ?? 100, place.height ?? 40),
+      );
+    });
+    if (options.single) {
+      await chromeStub.storage.local.set({
+        [SETTINGS_KEY]: { version: CURRENT_VERSION, maxSegmentsPerBatch: 1, concurrency: 1 },
+      });
+    }
+    const observe = vi.fn();
+    const unobserve = vi.fn();
+    const disconnect = vi.fn();
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor() {}
+      observe = observe;
+      unobserve = unobserve;
+      disconnect = disconnect;
+      takeRecords() { return []; }
+    });
+    const { worker, contentListener } = await loadContentScript();
+    vi.useFakeTimers();
+    const replies: Array<() => void> = [];
+    worker.mockImplementation((message, sender, respond) => {
+      if (!isTranslateRequest(message)) return false;
+      replies.push(() => autoReply()(message, sender, respond));
+      return true;
+    });
+    const done = dispatch(contentListener, MSG.TRANSLATE_PAGE);
+    for (let i = 0; i < 50 && translateRequests(worker).length === 0; i += 1) await flush(10);
+    expect(translateRequests(worker).length).toBeGreaterThan(0);
+    return {
+      paragraphs, worker, contentListener, observe, unobserve, disconnect, replies, done,
+      sent: () => sentBatches(worker).flat().map(item => item.text),
+    };
+  }
+
+  it('存在 IntersectionObserver 时立即翻译并挂载全部段落，含远在屏外的段落', async () => {
+    const page = await viewportPage(['Near paragraph', 'Far paragraph'], {
+      positions: [{ top: 100 }, { top: 3000 }],
+    });
+    expect(page.observe).not.toHaveBeenCalled();
+    expect(page.sent()).toEqual(['Near paragraph', 'Far paragraph']);
+    expect(hosts()).toHaveLength(2);
+    page.replies[0]();
+    await flush();
+    expect(hosts().map(bodyTextOf)).toEqual([translate('Near paragraph'), translate('Far paragraph')]);
+    await page.done;
+  });
+
+  it('视口内段落优先打包先发出，前后屏外段落紧随其后在同一轮内全部翻完', async () => {
+    const page = await viewportPage(['Above fold', 'In viewport', 'Below fold'], {
+      single: true,
+      positions: [{ top: -120 }, { top: 100 }, { top: 3000 }],
+    });
+    expect(page.sent()).toEqual(['In viewport']);
+    page.replies[0]();
+    await flush();
+    expect(page.sent()).toEqual(['In viewport', 'Above fold']);
+    page.replies[1]();
+    await flush();
+    expect(page.sent()).toEqual(['In viewport', 'Above fold', 'Below fold']);
+    page.replies[2]();
+    await flush();
+    expect(hosts()).toHaveLength(3);
+    expect(page.paragraphs.map(paragraph => {
+      const host = paragraph.querySelector('jy-translation');
+      return host === null ? null : bodyTextOf(host);
+    })).toEqual([translate('Above fold'), translate('In viewport'), translate('Below fold')]);
+    await page.done;
+  });
+
+  it('增量新增段落立即翻译，无需滚动；turbo:before-visit 立即取消并完整还原', async () => {
+    const page = await viewportPage(['Original issue'], { positions: [{ top: 100 }] });
+    page.replies[0]();
+    await flush();
+    await page.done;
+
+    const comment = document.createElement('p');
+    comment.textContent = 'Expanded comment';
+    vi.spyOn(comment, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 3000, 100, 40));
+    document.body.append(comment);
+    await flush();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(page.sent()).toEqual(['Original issue', 'Expanded comment']);
+    page.replies[1]();
+    await flush();
+    const commentHost = comment.querySelector('jy-translation');
+    expect(commentHost).not.toBeNull();
+    expect(bodyTextOf(commentHost as Element)).toBe(translate('Expanded comment'));
+
+    const inFlight = document.createElement('p');
+    inFlight.textContent = 'In flight comment';
+    vi.spyOn(inFlight, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 3000, 100, 40));
+    document.body.append(inFlight);
+    await flush();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(page.sent()).toEqual(['Original issue', 'Expanded comment', 'In flight comment']);
+    document.dispatchEvent(new Event('turbo:before-visit'));
+    expect(hosts()).toHaveLength(0);
+    expect(document.querySelector('[data-jy-id], [data-jy-translated]')).toBeNull();
+    page.replies[2]();
+    await flush();
+    expect(page.sent()).toEqual(['Original issue', 'Expanded comment', 'In flight comment']);
+    expect(hosts()).toHaveLength(0);
+  });
+
+  it('RESTORE_PAGE 立即取消在飞翻译并完整还原', async () => {
+    const page = await viewportPage(['Blocking paragraph'], { positions: [{ top: 100 }] });
+    expect(page.sent()).toEqual(['Blocking paragraph']);
+    await dispatch(page.contentListener, MSG.RESTORE_PAGE);
+    expect(hosts()).toHaveLength(0);
+    expect(document.querySelector('[data-jy-id], [data-jy-translated]')).toBeNull();
+    page.replies[0]();
+    await flush();
+    expect(hosts()).toHaveLength(0);
+    await page.done;
+  });
+
+  it('同文重复段落跨视口与屏外去重发送一次并渲染到全部副本', async () => {
+    const page = await viewportPage(['Duplicate paragraph', 'Duplicate paragraph'], {
+      positions: [{ top: 3000 }, { top: 100 }],
+    });
+    expect(translateRequests(page.worker)).toHaveLength(1);
+    expect(page.sent()).toEqual(['Duplicate paragraph']);
+    page.replies[0]();
+    await flush();
+    expect(hosts()).toHaveLength(2);
+    expect(hosts().map(bodyTextOf)).toEqual([
+      translate('Duplicate paragraph'),
+      translate('Duplicate paragraph'),
+    ]);
+    await page.done;
+    await dispatch(page.contentListener, MSG.RESTORE_PAGE);
+    expect(hosts()).toHaveLength(0);
+  });
+
+  it('混合批次先显示缓存命中，忽略旧会话推送，最终响应不重复挂载', async () => {
+    const page = await viewportPage(['Cached paragraph', 'Slow paragraph'], {
+      positions: [{ top: 100 }, { top: 200 }],
+    });
+    const { items, sessionId } = translateRequests(page.worker)[0].payload as SentMessage['payload'] & { sessionId: string };
+    const push = (id: string) => dispatchIgnored(page.contentListener, {
+      type: MSG.CACHE_HITS,
+      payload: { sessionId: id, results: [{ id: items[0].id, text: translate(items[0].text) }] },
+    });
+    push('old-session');
+    expect(hosts().map(bodyTextOf)).not.toContain(translate('Cached paragraph'));
+    push(sessionId);
+    expect(hosts().map(bodyTextOf)).toContain(translate('Cached paragraph'));
+    expect(hosts().map(bodyTextOf)).not.toContain(translate('Slow paragraph'));
+    const cached = hosts()[0];
+    page.replies[0]();
+    await flush();
+    expect(hosts()[0]).toBe(cached);
+    expect(hosts().map(bodyTextOf)).toEqual([translate('Cached paragraph'), translate('Slow paragraph')]);
+    await page.done;
+    await dispatch(page.contentListener, MSG.RESTORE_PAGE);
   });
 });

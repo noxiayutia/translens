@@ -3,10 +3,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHoverTranslator, type HoverController } from '../../src/content/hover';
-import { hideTooltip } from '../../src/content/tooltip';
+import { hideTooltip, showTooltip } from '../../src/content/tooltip';
 import { declarationBlock, declarations, parseDeclarations } from '../helpers/css';
 import { dispatchSynthetic, dispatchTrusted } from '../helpers/trusted-events';
-import type { InlineTranslation } from '../../src/content/inline-types';
+import type { InlineOptions, InlineTranslation } from '../../src/content/inline-types';
 
 /**
  * Shift + 悬停翻译（hover.ts）的行为测试。
@@ -16,7 +16,7 @@ import type { InlineTranslation } from '../../src/content/inline-types';
  * 监听器还挂在共享的 window/document 上跟本用例抢事件。
  */
 
-type TranslateFn = (text: string) => Promise<InlineTranslation>;
+type TranslateFn = (text: string, options?: InlineOptions) => Promise<InlineTranslation>;
 
 const HTML = [
   '<article>',
@@ -143,6 +143,7 @@ afterEach(() => {
   live = [];
   hideTooltip();
   for (const node of Array.from(document.querySelectorAll('[data-jy-root]'))) node.remove();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
@@ -166,7 +167,10 @@ describe('Shift 状态跟踪', () => {
     await settle();
 
     expect(translate).toHaveBeenCalledTimes(1);
-    expect(translate).toHaveBeenCalledWith('First paragraph');
+    expect(translate).toHaveBeenCalledWith(
+      'First paragraph',
+      expect.objectContaining({ signal: expect.any(AbortSignal), onDelta: expect.any(Function) }),
+    );
     expect(bubbleText()).toBe('译文:First paragraph');
     expect(bubble()?.parentElement).toBe(document.documentElement);
   });
@@ -446,7 +450,10 @@ describe('安全闸门：只响应真实用户手势（isTrusted）', () => {
     enter('one');
     await settle();
 
-    expect(translate).toHaveBeenCalledWith('First paragraph');
+    expect(translate).toHaveBeenCalledWith(
+      'First paragraph',
+      expect.objectContaining({ signal: expect.any(AbortSignal), onDelta: expect.any(Function) }),
+    );
     expect(bubbleText()).toBe('译文:First paragraph');
   });
 });
@@ -477,7 +484,11 @@ describe('请求去重与缓存', () => {
     await settle();
 
     expect(translate).toHaveBeenCalledTimes(2);
-    expect(translate).toHaveBeenNthCalledWith(2, 'Second paragraph');
+    expect(translate).toHaveBeenNthCalledWith(
+      2,
+      'Second paragraph',
+      expect.objectContaining({ signal: expect.any(AbortSignal), onDelta: expect.any(Function) }),
+    );
     expect(bubbleText()).toBe('译文:Second paragraph');
   });
 
@@ -489,7 +500,10 @@ describe('请求去重与缓存', () => {
     await settle();
 
     // 而不是只翻加粗的那一截。
-    expect(translate).toHaveBeenCalledWith('Third bold section tail');
+    expect(translate).toHaveBeenCalledWith(
+      'Third bold section tail',
+      expect.objectContaining({ signal: expect.any(AbortSignal), onDelta: expect.any(Function) }),
+    );
   });
 
   /**
@@ -504,7 +518,10 @@ describe('请求去重与缓存', () => {
     await settle();
 
     expect(translate).toHaveBeenCalledTimes(1);
-    expect(translate).toHaveBeenCalledWith('Products');
+    expect(translate).toHaveBeenCalledWith(
+      'Products',
+      expect.objectContaining({ signal: expect.any(AbortSignal), onDelta: expect.any(Function) }),
+    );
     expect(bubbleText()).toBe('译文:Products');
 
     const host = highlightHost();
@@ -705,5 +722,150 @@ describe('开关与生命周期', () => {
     slow.resolve('First paragraph', { ok: true, text: '迟到的译文' });
     await vi.advanceTimersByTimeAsync(10);
     expect(bubble()).toBeNull();
+  });
+
+  it('reset 清空会话缓存：还原后同一段会重新请求，不展示旧译文', async () => {
+    const translate = autoTranslate();
+    const controller = givenHover(translate, 0);
+    pressShift();
+    enter('one');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(translate).toHaveBeenCalledTimes(1);
+
+    controller.reset();
+    enter('one');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(translate).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('流式增量、部分失败与立刻中止', () => {
+  function streamingTranslate() {
+    let options: InlineOptions | undefined;
+    let resolveRequest!: (value: InlineTranslation) => void;
+    const translate = vi.fn((text: string, received?: InlineOptions) => {
+      options = received;
+      return new Promise<InlineTranslation>((resolve) => {
+        resolveRequest = resolve;
+      });
+    });
+    return {
+      translate,
+      options: () => options,
+      resolve: (value: InlineTranslation) => resolveRequest(value),
+    };
+  }
+
+  it('增量按安全文本追加（不解析 HTML），done 后才出现复制完整译文的按钮', async () => {
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const stream = streamingTranslate();
+    givenHover(stream.translate, 0);
+    pressShift();
+    enter('one');
+    await vi.advanceTimersByTimeAsync(10);
+
+    stream.options()?.onDelta('<b>你');
+    stream.options()?.onDelta('好</b>');
+    expect(bubbleText()).toBe('<b>你好</b>');
+    expect(bubbleState()).toBe('pending');
+    expect(bubble()?.shadowRoot?.querySelector('button')).toBeNull();
+    expect(bubble()?.shadowRoot?.querySelectorAll('b, img, script')).toHaveLength(0);
+
+    stream.resolve({ ok: true, text: '<b>你好</b>' });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(bubbleState()).toBe('done');
+    expect(bubbleText()).toBe('<b>你好</b>');
+
+    const button = bubble()?.shadowRoot?.querySelector('button') as HTMLButtonElement | null;
+    expect(button?.textContent).toBe('复制');
+    if (button !== null) {
+      dispatchTrusted(button, new MouseEvent('click', { bubbles: true, composed: true }));
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writeText).toHaveBeenCalledWith('<b>你好</b>');
+    expect(button?.textContent).toBe('已复制');
+  });
+
+  it('部分输出后失败：保留已到达的部分译文并在下方展示轻量错误提示，不挂复制按钮', async () => {
+    const stream = streamingTranslate();
+    givenHover(stream.translate, 0);
+    pressShift();
+    enter('one');
+    await vi.advanceTimersByTimeAsync(10);
+
+    stream.options()?.onDelta('半句译文');
+    stream.resolve({ ok: false, message: '流式中断' });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(bubbleState()).toBe('error');
+    expect(bubbleText()).toBe('半句译文');
+    expect(bubble()?.shadowRoot?.querySelector('.jy-notice')?.textContent).toBe('流式中断');
+    expect(bubble()?.shadowRoot?.querySelector('button')).toBeNull();
+  });
+
+  it('关闭浮层立刻 abort 在飞请求；迟到的增量与结果全部忽略', async () => {
+    const stream = streamingTranslate();
+    givenHover(stream.translate, 0);
+    pressShift();
+    enter('one');
+    await vi.advanceTimersByTimeAsync(10);
+    const options = stream.options();
+    expect(options?.signal.aborted).toBe(false);
+
+    hideTooltip();
+    expect(options?.signal.aborted).toBe(true);
+    options?.onDelta('迟到增量');
+    stream.resolve({ ok: true, text: '迟到译文' });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(bubble()).toBeNull();
+  });
+
+  it('离开正在流式输出的段落时立刻中断并撤掉加载态', async () => {
+    const stream = streamingTranslate();
+    givenHover(stream.translate, 0);
+    pressShift();
+    enter('one');
+    await vi.advanceTimersByTimeAsync(10);
+    stream.options()?.onDelta('半句');
+    dispatchTrusted(byId('one'), new MouseEvent('mouseout', { bubbles: true }));
+    expect(stream.options()?.signal.aborted).toBe(true);
+    expect(bubble()).toBeNull();
+  });
+
+  it('换段（含在飞/延时中）立刻 abort 上一段请求并作废旧结果；mouseout 取消未到点的延时', async () => {
+    const stream = streamingTranslate();
+    givenHover(stream.translate, 50);
+    pressShift();
+    enter('one');
+    await vi.advanceTimersByTimeAsync(60);
+    const first = stream.options();
+    expect(first?.signal.aborted).toBe(false);
+
+    enter('two');
+    // 切段立刻中止上一段，不等新段延时，也不等旧结果回来。
+    expect(first?.signal.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(bubble()).toBeNull();
+
+    // 指针离开当前段落：取消还没到点的延时，之后到点也不发请求。
+    enter('one');
+    await vi.advanceTimersByTimeAsync(10);
+    dispatchTrusted(byId('one'), new MouseEvent('mouseout', { bubbles: true, relatedTarget: byId('wrap') }));
+    await vi.advanceTimersByTimeAsync(200);
+    // 只有第一段那一次请求（被 abort 的那次）；切段与离开后的悬停延时都没有发新请求。
+    expect(stream.translate).toHaveBeenCalledTimes(1);
+  });
+
+  it('另一入口显示浮层（如划词 chip）会作废悬停未到点的延时，不抢回气泡', async () => {
+    const translate = autoTranslate();
+    givenHover(translate, 50);
+    pressShift();
+    enter('one');
+    await vi.advanceTimersByTimeAsync(10);
+    // 模拟划词在这时显示自己的小气泡（也是同一个浮层所有者）。
+    showTooltip({ top: 10, left: 10, width: 10, height: 10 }, { text: '', variant: 'chip' });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(translate).not.toHaveBeenCalled();
+    expect(bubble()?.shadowRoot?.querySelector('.jy-bubble')?.getAttribute('data-variant')).toBe('chip');
   });
 });

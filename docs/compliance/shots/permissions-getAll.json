@@ -1,0 +1,11 @@
+{
+  "origins": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "permissions": [
+    "activeTab",
+    "contextMenus",
+    "storage"
+  ]
+}

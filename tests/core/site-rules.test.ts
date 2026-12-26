@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { isNeverTranslate, matchSiteRule } from '../../src/core/site-rules';
+import {
+  isNeverTranslate,
+  matchSiteRule,
+  resolveEffectiveMainContentOnly,
+  resolveSiteScope,
+} from '../../src/core/site-rules';
 
 /** 只关心 pattern/action 两个字段，用最小形状构造，避免与设置层耦合。 */
-function rule(pattern: string, action: 'translate' | 'never') {
+function rule(pattern: string, action: 'translate' | 'never' | 'content-only' | 'full-page') {
   return { pattern, action };
 }
 
@@ -103,5 +108,84 @@ describe('isNeverTranslate', () => {
     expect(
       isNeverTranslate([rule('*.example.com', 'never'), rule('other.com', 'translate')], 'www.example.com'),
     ).toBe(true);
+  });
+});
+
+describe('resolveSiteScope', () => {
+  it('首条命中 content-only → true，full-page → false', () => {
+    expect(resolveSiteScope([rule('example.com', 'content-only')], 'example.com')).toBe(true);
+    expect(resolveSiteScope([rule('example.com', 'full-page')], 'example.com')).toBe(false);
+  });
+
+  it('未命中或首条命中是 never / translate → null（不覆盖范围，交给全局默认）', () => {
+    expect(resolveSiteScope([], 'example.com')).toBeNull();
+    expect(resolveSiteScope([rule('other.com', 'content-only')], 'example.com')).toBeNull();
+    expect(resolveSiteScope([rule('example.com', 'never')], 'example.com')).toBeNull();
+    expect(resolveSiteScope([rule('example.com', 'translate')], 'example.com')).toBeNull();
+  });
+
+  it('通配符与首条命中优先级：自上而下首条定性', () => {
+    expect(resolveSiteScope([rule('*.example.com', 'content-only')], 'www.example.com')).toBe(true);
+    expect(resolveSiteScope([rule('*.example.com', 'full-page')], 'a.b.example.com')).toBe(false);
+    expect(
+      resolveSiteScope(
+        [rule('example.com', 'full-page'), rule('example.com', 'content-only')],
+        'example.com',
+      ),
+    ).toBe(false);
+    expect(
+      resolveSiteScope(
+        [rule('example.com', 'translate'), rule('example.com', 'content-only')],
+        'example.com',
+      ),
+    ).toBeNull();
+    expect(
+      resolveSiteScope(
+        [rule('*.example.com', 'never'), rule('www.example.com', 'content-only')],
+        'www.example.com',
+      ),
+    ).toBeNull();
+  });
+});
+
+describe('resolveEffectiveMainContentOnly：弹窗临时切换 > 站点规则 > 全局默认', () => {
+  it('无临时切换、无站点范围规则时取全局默认（true / false 两侧都要）', () => {
+    expect(resolveEffectiveMainContentOnly([], 'example.com', true, null)).toBe(true);
+    expect(resolveEffectiveMainContentOnly([], 'example.com', false, null)).toBe(false);
+    expect(resolveEffectiveMainContentOnly([rule('example.com', 'never')], 'example.com', false, null)).toBe(false);
+    expect(resolveEffectiveMainContentOnly([rule('example.com', 'translate')], 'example.com', true, null)).toBe(true);
+  });
+
+  it('站点规则 content-only / full-page 覆盖全局默认', () => {
+    expect(
+      resolveEffectiveMainContentOnly([rule('example.com', 'content-only')], 'example.com', false, null),
+    ).toBe(true);
+    expect(
+      resolveEffectiveMainContentOnly([rule('example.com', 'full-page')], 'example.com', true, null),
+    ).toBe(false);
+  });
+
+  it('弹窗临时切换压过站点规则与全局默认（两侧都要）', () => {
+    expect(
+      resolveEffectiveMainContentOnly([rule('example.com', 'content-only')], 'example.com', true, false),
+    ).toBe(false);
+    expect(
+      resolveEffectiveMainContentOnly([rule('example.com', 'full-page')], 'example.com', false, true),
+    ).toBe(true);
+  });
+
+  it('完整优先级矩阵：override > 规则 > 默认', () => {
+    const rules = [rule('*.example.com', 'content-only')];
+    // 规则命中（content-only）覆盖默认 false
+    expect(resolveEffectiveMainContentOnly(rules, 'www.example.com', false, null)).toBe(true);
+    // 临时覆盖 false 压过 content-only 规则
+    expect(resolveEffectiveMainContentOnly(rules, 'www.example.com', true, false)).toBe(false);
+    // 临时覆盖 true 压过 full-page 规则
+    const full = [rule('*.example.com', 'full-page')];
+    expect(resolveEffectiveMainContentOnly(full, 'www.example.com', true, null)).toBe(false);
+    expect(resolveEffectiveMainContentOnly(full, 'www.example.com', false, true)).toBe(true);
+    // 无关主机名不吃规则，回落默认
+    expect(resolveEffectiveMainContentOnly(rules, 'other.org', true, null)).toBe(true);
+    expect(resolveEffectiveMainContentOnly(rules, 'other.org', false, null)).toBe(false);
   });
 });

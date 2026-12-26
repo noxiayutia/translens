@@ -68,9 +68,44 @@ export function matchSiteRule(rules: readonly SiteRule[], hostname: string): Sit
  * 本站是否禁止整页翻译。**首条命中定性**，不是 any-never：`pickSiteRules` 不去重、不排序，
  * `[translate, never]` 同 pattern 在脏存储里今天就能出现，两种语义结果相反（测试钉住前者）。
  *
- * `action: 'translate'`（总是翻译）今天**不产生任何可观察行为**——本扩展没有自动翻译，
- * 所以设置页本轮也不提供这个动作（规格 §5）。这里只认 never。
+ * 这里只认 never。`action: 'translate'` 的消费者是自动翻译（`content/auto-translate.ts`），
+ * 它读的是 `matchSiteRule` 而不是本函数——"禁止整页"与"总是自动翻"是两条独立的判据，
+ * 混进一个布尔量会让调用方分不清"没命中规则"与"命中了别的动作"。
  */
 export function isNeverTranslate(rules: readonly SiteRule[], hostname: string): boolean {
   return matchSiteRule(rules, hostname)?.action === 'never';
+}
+
+/**
+ * 站点规则决定的**翻译范围**：首条命中为 `content-only` → `true`（仅翻正文），
+ * `full-page` → `false`（翻译整页），其余（未命中或首条命中是 `never` / `translate`）→ `null`
+ * （不覆盖范围，交给全局默认档决定）。
+ *
+ * 与 `isNeverTranslate` 同一条「首条命中定性」语义：规则顺序就是优先级。`never` / `translate`
+ * 管的是"要不要翻"，不是"翻多大范围"，所以它们在这里返回 `null` 而不是 `true`/`false`。
+ */
+export function resolveSiteScope(rules: readonly SiteRule[], hostname: string): boolean | null {
+  const rule = matchSiteRule(rules, hostname);
+  if (rule === null) return null;
+  if (rule.action === 'content-only') return true;
+  if (rule.action === 'full-page') return false;
+  return null;
+}
+
+/**
+ * 最终生效的「只翻正文」档位。优先级：当前页弹窗临时切换（非 `null`）> 站点规则
+ * （`content-only` / `full-page`）> 全局默认开关。
+ *
+ * 纯函数：三个来源都从参数进来，不读存储也不读页面状态，便于内容脚本、弹窗与测试共用同一套判定。
+ */
+export function resolveEffectiveMainContentOnly(
+  rules: readonly SiteRule[],
+  hostname: string,
+  defaultMainContentOnly: boolean,
+  pageScopeOverride: boolean | null,
+): boolean {
+  if (pageScopeOverride !== null) return pageScopeOverride;
+  const siteScope = resolveSiteScope(rules, hostname);
+  if (siteScope !== null) return siteScope;
+  return defaultMainContentOnly;
 }

@@ -65,6 +65,13 @@ export interface StubStorageArea {
    * 也能直接当 `core/cache.ts` 的 `StorageArea` 用。
    */
   keys(): Promise<string[]>;
+  /**
+   * `chrome.storage.local.getBytesInUse(null)` 的替身（T5：设置页显示"本地占用"）。
+   *
+   * 口径与宿主一致：值的 `JSON.stringify` 后按 UTF-8 计长，键名不计。`keys` 支持
+   * `null`（全量）/ 单个键 / 键数组——设置页用的正是 `null`。
+   */
+  getBytesInUse(keys?: string | string[] | null): Promise<number>;
   /** 测试直读：当前全部键值的深拷贝快照 */
   snapshot(): Record<string, unknown>;
   size(): number;
@@ -101,6 +108,16 @@ function createStorageArea(): StubStorageArea {
     async keys() {
       return [...data.keys()];
     },
+    async getBytesInUse(keys) {
+      const picked = keys === null || keys === undefined ? [...data.keys()] : typeof keys === 'string' ? [keys] : keys;
+      let total = 0;
+      for (const key of picked) {
+        if (!data.has(key)) continue;
+        // 与 `memory-storage.ts` 的字节口径一致：值序列化后按 UTF-8 计长。
+        total += new TextEncoder().encode(JSON.stringify(data.get(key)) ?? '').length;
+      }
+      return total;
+    },
     snapshot,
     size: () => data.size,
   };
@@ -117,9 +134,18 @@ export interface StubTab {
 export interface SentTabMessage {
   tabId: number;
   message: unknown;
+  /**
+   * 第三参数（`{ frameId }`）。`undefined` = 广播给该标签页的**每一帧**。
+   *
+   * `all_frames: true` 之后这个字段就是路由本身：页面级消息必须带 `{ frameId: 0 }`，
+   * 动作类消息必须**不带**（要广播）。断言"发了几条"看不出这个区别，只有记下来才看得出。
+   */
+  options?: { frameId?: number };
 }
 
 export interface StubTabs {
+  onRemoved: StubEvent<(id: number) => void>;
+  onUpdated: StubEvent<(id: number, info: { status?: string }) => void>;
   /** 下一次 `query` 返回的标签页，默认是一个 `id: 7` 的活动标签 */
   activeTabs: StubTab[];
   /**
@@ -145,7 +171,7 @@ export interface StubTabs {
    */
   created: Array<{ url?: string }>;
   query(queryInfo: unknown): Promise<StubTab[]>;
-  sendMessage(tabId: number, message: unknown): Promise<unknown>;
+  sendMessage(tabId: number, message: unknown, options?: { frameId?: number }): Promise<unknown>;
   create(props: { url?: string }): Promise<StubTab>;
 }
 
@@ -158,6 +184,11 @@ export interface StubMenuCreateProps {
 export interface StubMenuClickInfo {
   menuItemId: string;
   selectionText?: string;
+  /**
+   * 选区所在的帧（真机由浏览器给出，顶层帧是 0）。划词菜单按它定点投递——
+   * 不带这个字段的用例走的是"顶层帧"那条路径。
+   */
+  frameId?: number;
 }
 
 export interface StubContextMenus {
@@ -221,6 +252,76 @@ export type StubMessageListener = (
   sendResponse: (response?: unknown) => void,
 ) => boolean | undefined;
 
+/** 双向端口的一个端点（同时兼容 service worker 侧与内容脚本侧的用法）。 */
+export interface StubPort {
+  readonly name: string;
+  readonly sender: unknown;
+  readonly onMessage: StubEvent<(message: unknown) => void>;
+  readonly onDisconnect: StubEvent<() => void>;
+  /** 对端发过来的消息（按到达顺序）。 */
+  readonly received: unknown[];
+  readonly disconnected: boolean;
+  /** 发给对端；端口已断开时与真机一样抛错。 */
+  postMessage(message: unknown): void;
+  /** 断开连接并触发对端的 `onDisconnect`。 */
+  disconnect(): void;
+}
+
+interface LinkedPorts {
+  server: StubPort;
+  client: StubPort;
+}
+
+function createLinkedPorts(name: string, sender: unknown): LinkedPorts {
+  interface Endpoint {
+    onMessage: StubEvent<(message: unknown) => void>;
+    onDisconnect: StubEvent<() => void>;
+    received: unknown[];
+    disconnected: boolean;
+  }
+  const endpoints: [Endpoint, Endpoint] = [
+    {
+      onMessage: createEvent<(message: unknown) => void>(),
+      onDisconnect: createEvent<() => void>(),
+      received: [],
+      disconnected: false,
+    },
+    {
+      onMessage: createEvent<(message: unknown) => void>(),
+      onDisconnect: createEvent<() => void>(),
+      received: [],
+      disconnected: false,
+    },
+  ];
+  const make = (selfIndex: 0 | 1, otherIndex: 0 | 1): StubPort => {
+    const self = endpoints[selfIndex];
+    const other = endpoints[otherIndex];
+    return {
+      name,
+      sender,
+      onMessage: self.onMessage,
+      onDisconnect: self.onDisconnect,
+      received: self.received,
+      get disconnected() {
+        return self.disconnected;
+      },
+      postMessage(message) {
+        if (self.disconnected) throw new Error('Attempting to use a disconnected port object.');
+        other.received.push(message);
+        other.onMessage.emit(message);
+      },
+      disconnect() {
+        if (self.disconnected) return;
+        self.disconnected = true;
+        if (other.disconnected) return;
+        other.disconnected = true;
+        other.onDisconnect.emit();
+      },
+    };
+  };
+  return { server: make(0, 1), client: make(1, 0) };
+}
+
 export interface MessageDispatch {
   /** 各监听器的返回值，按注册顺序（本插件只有一个） */
   returns: unknown[];
@@ -237,6 +338,18 @@ export interface MessageDispatch {
 export interface StubRuntime {
   onInstalled: StubEvent<() => void>;
   onMessage: StubEvent<StubMessageListener>;
+  /** service worker 侧监听的连接事件（`chrome.runtime.onConnect`）。 */
+  onConnect: StubEvent<(port: StubPort) => void>;
+  /**
+   * 内容脚本侧发起一个端口连接：触发 `onConnect`，返回客户端端点。
+   * 支持真机的 `{ name }` 形状，也支持直接传端口名与（可选的）sender 供测试指定标签页。
+   */
+  connect(
+    nameOrInfo: string | { name?: string; frameId?: number; tab?: { id?: number } },
+    sender?: unknown,
+  ): StubPort;
+  /** 已创建的服务端端口（按连接顺序），供只读取证的测试使用。 */
+  ports: StubPort[];
   /**
    * 置为 true 后 `sendResponse` 会抛错，模拟**消息端口已经关闭**：内容脚本自己的
    * 超时、页面跳走、service worker 被回收，真机上都是这个异常
@@ -294,6 +407,8 @@ export const DEFAULT_ACTIVE_TAB: StubTab = { id: 7, active: true, currentWindow:
 function createRuntime(): StubRuntime {
   const onInstalled = createEvent<() => void>();
   const onMessage = createEvent<StubMessageListener>();
+  const onConnect = createEvent<(port: StubPort) => void>();
+
 
   /** `onMessage` 监听器的收发状态机；`dispatchMessage` 与 `sendMessage` 共用一份口径。 */
   function deliver(message: unknown, sender: unknown, failSendResponse: boolean): MessageDispatch {
@@ -344,6 +459,19 @@ function createRuntime(): StubRuntime {
   const runtime: StubRuntime = {
     onInstalled,
     onMessage,
+    onConnect,
+    ports: [],
+    connect(nameOrInfo, sender) {
+      const name = typeof nameOrInfo === 'string' ? nameOrInfo : (nameOrInfo?.name ?? '');
+      const info = typeof nameOrInfo === 'string' ? undefined : nameOrInfo;
+      const actualSender =
+        sender ?? (info?.tab ? { tab: info.tab } : { id: 'jinyi-test', tab: { id: DEFAULT_ACTIVE_TAB.id } });
+      const link = createLinkedPorts(name, actualSender);
+
+      runtime.ports.push(link.server);
+      onConnect.emit(link.server);
+      return link.client;
+    },
     failSendResponse: false,
     noReceiver: false,
     sentMessages: [],
@@ -406,6 +534,8 @@ function createContextMenus(): StubContextMenus {
 
 function createTabs(): StubTabs {
   const tabs: StubTabs = {
+    onRemoved: createEvent(),
+    onUpdated: createEvent(),
     activeTabs: [{ ...DEFAULT_ACTIVE_TAB }],
     queries: [],
     sent: [],
@@ -420,8 +550,8 @@ function createTabs(): StubTabs {
       tabs.created.push({ ...props });
       return { id: 99 };
     },
-    async sendMessage(tabId, message) {
-      tabs.sent.push({ tabId, message });
+    async sendMessage(tabId, message, options) {
+      tabs.sent.push({ tabId, message, ...(options === undefined ? {} : { options }) });
       if (tabs.rejectSendMessage) {
         // 真机在没有接收方（chrome://、未注入内容脚本的页面）时就是这个拒绝。
         throw new Error(`Could not establish connection. Receiving end does not exist.（tab ${tabId}）`);
@@ -452,6 +582,7 @@ export function createChromeStub(): ChromeStub {
     contextMenus,
     tabs,
     async reset() {
+      for (const port of stub.runtime.ports.splice(0)) port.disconnect();
       await Promise.all([local.clear(), session.clear()]);
       contextMenus.created = [];
       contextMenus.removeAllCalls = 0;

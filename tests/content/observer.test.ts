@@ -824,7 +824,9 @@ describe('增量翻译：失败处理与布局不变式', () => {
       const { worker, contentListener } = await loadContentScript();
       worker.mockImplementation(autoReply());
       await dispatch(contentListener, MSG.TRANSLATE_PAGE);
-      expect(reads).toBe(1);
+      // 2 次（T4 之前 1 次）：页面级假名扫描 1 次 + 正文识别给 body 打的基线分 1 次。
+      // 两个都在整页翻译那一刻各做一次，增量轮一个都不做（下面那条断言钉的就是这个）。
+      expect(reads).toBe(2);
       resetCounts(worker);
 
       // 无假名、也无简繁特征字的纯汉字段：默认判据下"已是简体中文"。修复前增量轮
@@ -834,8 +836,8 @@ describe('增量翻译：失败处理与布局不变式', () => {
 
       expect(sentTexts(worker)).toContain('日本橋三丁目');
       expect(findHostByText(translate('日本橋三丁目'))).toBeDefined();
-      // 增量轮**没有**再读整页文本：判定来自缓存。
-      expect(reads).toBe(1);
+      // 增量轮**没有**再读整页文本：判定来自缓存（正文根同样是首轮那一个，不重选）。
+      expect(reads).toBe(2);
     } finally {
       delete (document.body as unknown as { textContent?: unknown }).textContent;
     }
@@ -1078,21 +1080,12 @@ describe('增量翻译：可见性变化（下拉菜单展开也要翻）', () =
     // 失败态把它的 display 放回可见，一个都不许变成属性候选往队列里多塞一棵子树。
     // 拆掉回调里的 `[data-jy-root]` 排除，失败写回的可见 span 会多出一轮扫描——这里当场见红。
     //
-    // 名单里那第二个根是**我们自己刚弹出来的 toast**，与本次事故无关、也与自变更防护无关：
-    // 观察根提到 `documentElement` 之后，挂在它下面的 `#jy-toast` 成为一次 childList 新增，
-    // 于是被本轮当成一个候选根扫一次（扫它得到 0 段，不产生请求——整批同码错误本来就该弹
-    // 这一条提示）。保留这个"多一跳"是有意的：既不在这里提前过滤 `[data-jy-root]`
-    // （那会把"自变更守卫哪天被改坏"的污染静默吞掉），也让本条的计数**更敏感**——
-    // 自变更若真的滚出第三轮，多出来的扫描一样会让下面的相等断言见红。
-    // 身份比较：`toEqual` 对 DOM 节点是结构比较（`isEqualNode`），同构克隆体会假通过；
-    // 个数与顺序照旧钉死，但两个根必须是**那两个**节点本身。
-    const roots = subtreeCollect.mock.calls.map((call) => call[0]);
-    expect(roots).toHaveLength(2);
-    expect(roots[0]).toBe(document.getElementById('mi'));
-    expect(roots[1]).toBe(document.getElementById('jy-toast'));
+    // 插件自己的 toast 仍应出现，但和异步挂载的宿主一样，不能触发增量重扫。
+    expect(document.getElementById('jy-toast')).not.toBeNull();
     const scans = subtreeCollect.mock.calls.length;
     const requests = translateRequests(worker).length;
-    expect(scans).toBe(2);
+    expect(scans).toBe(1);
+    expect(subtreeCollect.mock.calls[0][0]).toBe(document.getElementById('mi'));
 
     // 反复 flush + 推窗口：计数一个都不许多。
     for (let i = 0; i < 5; i += 1) {
